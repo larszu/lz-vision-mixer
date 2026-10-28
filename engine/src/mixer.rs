@@ -285,6 +285,9 @@ pub struct Mixer {
     pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
     /// Label text drawn on each multiview tile.
     labels: Mutex<BTreeMap<usize, String>>,
+    /// Last frame per input (or when it was started): a source that stalls
+    /// without an error is caught by this, not by its bus.
+    last_frame: Arc<Mutex<BTreeMap<usize, Instant>>>,
     me: Weak<Mixer>,
 }
 
@@ -546,6 +549,7 @@ impl Mixer {
             keybus: Mutex::new(None),
             displays: Mutex::new(BTreeMap::new()),
             labels: Mutex::new(BTreeMap::new()),
+            last_frame: Arc::new(Mutex::new(BTreeMap::new())),
             me: me.clone(),
         });
         mixer.rescan_media();
@@ -1638,6 +1642,10 @@ impl Mixer {
             Some(p) => Runner::start_pipeline(p, false, false, on_event),
             None => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
+        self.last_frame.lock().unwrap().insert(slot, Instant::now());
+        if let Ok(r) = &started {
+            self.watch_frames(r, slot);
+        }
         match started {
             Ok(r) => c.slots[i].runner = Some(r),
             Err(e) => {
@@ -2499,6 +2507,7 @@ impl Mixer {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(m) = me.upgrade() else { return };
                 m.apply_labels();
+                m.check_stall();
                 let t = m.core.lock().unwrap().timer.state();
                 if t.text != last_timer {
                     m.show_timer(&t.text);
@@ -3159,6 +3168,38 @@ impl Mixer {
         self.apply_program(c);
         self.apply_preview(c);
         self.apply_audio(c);
+    }
+
+    /// Notes every frame an input pipeline hands to the mixer.
+    fn watch_frames(&self, r: &Runner, slot: usize) {
+        let channel = format!("in{slot}");
+        let sink = r.pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+            e.factory().is_some_and(|f| f.name() == "intervideosink") && e.property::<String>("channel") == channel
+        });
+        let Some(pad) = sink.and_then(|e| e.static_pad("sink")) else { return };
+        let last = self.last_frame.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if let Ok(mut m) = last.try_lock() {
+                m.insert(slot, Instant::now());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    /// Programme source without a picture for two seconds: fail-safe.
+    fn check_stall(&self) {
+        let mut c = self.core.lock().unwrap();
+        let Some(p) = c.program else { return };
+        let Ok(i) = c.si(p) else { return };
+        if c.slots[i].info.spec.is_none() || c.failsafe.is_none() {
+            return;
+        }
+        let stalled = self.last_frame.lock().unwrap().get(&p).is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+        if stalled {
+            self.failsafe_take(&mut c, p);
+            drop(c);
+            self.notify();
+        }
     }
 
     /// The timer line under the clock; empty while the timer is unused.
