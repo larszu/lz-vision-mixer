@@ -346,6 +346,22 @@ export interface State {
   displays: string[]
   triggers: Trigger[]
   aux: AuxBus[]
+  replay: Replay
+}
+
+export interface Replay {
+  cameras: number[]
+  bufferS: number
+  slot: number | null
+  markIn: number | null
+  markOut: number | null
+  speed: number
+  clips: { camera: number; fromMs: number; toMs: number }[]
+  playing: boolean
+  /** Seconds in each camera's ring. */
+  bufferedS: [number, number][]
+  /** Engine clock, the marks are on it. */
+  nowMs: number
 }
 
 export type AuxSource = { kind: 'program' } | { kind: 'clean' } | { kind: 'input'; slot: number } | { kind: 'still'; name: string } | { kind: 'black' }
@@ -424,6 +440,13 @@ export type Command =
   | { cmd: 'setTally'; targets: string[] }
   | { cmd: 'setTriggers'; triggers: Trigger[] }
   | { cmd: 'setAux'; index: number; source?: AuxSource; muted?: boolean }
+  | { cmd: 'setReplay'; cameras?: number[]; bufferS?: number; slot?: number | null; speed?: number }
+  | { cmd: 'replayMark'; point: 'in' | 'out' | 'clear' }
+  | { cmd: 'replayPlay'; camera?: number; speed?: number; seconds?: number }
+  | { cmd: 'replayStop' }
+  | { cmd: 'replayAddClip'; camera?: number; seconds?: number }
+  | { cmd: 'replayClearClips' }
+  | { cmd: 'replayReel'; speed?: number }
   | { cmd: 'auxBlank'; index: number; on: boolean; still?: string }
   | { cmd: 'transport'; slot: number; action: TransportAction; positionMs?: number; index?: number }
   | {

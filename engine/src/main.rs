@@ -14,6 +14,7 @@ mod perf;
 mod picker;
 mod player;
 mod production;
+mod replay;
 mod runner;
 mod server;
 mod specs;

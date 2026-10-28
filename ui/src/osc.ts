@@ -47,6 +47,7 @@ export const OSC_RECEIVE: OscEntry[] = [
   { address: '/lzvm/timer/start · /stop · /reset · /toggle', hint: 'Multiview timer' },
   { address: '/lzvm/show/load s:name', hint: 'Load a show' },
   { address: '/lzvm/aux/<i>/pause [s:still] · /resume', hint: 'Stream blanker on an aux bus' },
+  { address: '/lzvm/replay/in · /out · /play [f:seconds f:speed] · /stop · /reel', hint: 'Instant replay' },
   { address: '/lzvm/player/<n>/play · /pause · /toggle · /cue · /next · /prev', hint: 'Clip player of an input' },
   { address: '/lzvm/caption s:text [i:layer]', hint: 'Text for the captions graphic' },
   { address: '/lzvm/cmd s:json', hint: 'Any API command' },

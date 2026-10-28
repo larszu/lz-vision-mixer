@@ -323,6 +323,18 @@ Feedback goes to every target in `state.osc.targets` (`{ cmd: 'setOscTargets'; t
 | `iso:<folder>` | ISO recording: every input that has a source (picture and its own pre-fader sound) and the programme, each as `iso-<stamp>-<nn>-<name>.mp4` / `iso-<stamp>-PGM.mp4` in the folder, H.264/AAC, started and stopped together. One at a time. |
 | `audio:<AudioDevice.id>` | Programme audio to an audio interface, headphones or a virtual device (BlackHole, Dante Virtual Soundcard) — e.g. into the intercom's Program channel or for monitoring |
 
+## Instant replay
+
+```ts
+| { cmd: 'setReplay'; cameras?: number[]; bufferS?: number /* 5..600 */; slot?: number | null /* the replay input */; speed?: number /* 0.1..2 */ }
+| { cmd: 'replayMark'; point: 'in' | 'out' | 'clear' }
+| { cmd: 'replayPlay'; camera?: number; speed?: number; seconds?: number }   // marks, or the last `seconds` (default 10)
+| { cmd: 'replayStop' }
+| { cmd: 'replayAddClip'; camera?: number; seconds?: number } | { cmd: 'replayClearClips' } | { cmd: 'replayReel'; speed?: number }
+```
+
+Every replay camera is encoded (H.264, a keyframe every 10 frames, 20 Mbit/s) into a ring of the last `bufferS` seconds in memory — about 150 MB per camera for a minute. A replay starts on the keyframe at or before its in point and plays on the replay input (source spec `replay`), stretched for slow motion; it stands on its last frame at the end, the reel plays its scenes one after the other. `state.replay` carries the settings, `playing`, `bufferedS` per camera and `nowMs` (the clock marks are on). Marks and reel scenes are not kept across restarts. GET `/api/replay/in|out|play|stop|reel`, `/api/replay/last/<seconds>`; OSC `/lzvm/replay/in|out|play [seconds speed]|stop|reel`.
+
 ### Routing: aux buses, clean feed, mix-minus
 
 An output spec may end in `#src=<pgm|clean|aux1|aux2>` (picture) and `#audio=<pgm|minus:<input>>` (sound), e.g. `srt://0.0.0.0:9100?mode=listener#src=aux1` or `ndi:Guest return#audio=minus:3`. `clean` is the programme without overlays and graphics. Aux buses (`state.aux`, `{ index, source, muted, resume }`):

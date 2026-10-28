@@ -44,6 +44,7 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
 - **Fail-safe input**: if the programme source fails, ends, or freezes for two seconds, this input goes on air by itself.
 - **Web pages as inputs** (`web:<url>`): social walls, scores, clocks — rendered by the graphics app.
 - **Aux buses, clean feed, stream blanker, mix-minus**: outputs can send a bus of their own (programme, clean feed without overlays and graphics, any input, a still), the stream can go to a pause picture without sound while the room goes on, and a remote guest can get the programme sound without themselves.
+- **Instant replay**: the chosen cameras run into a ring of the last seconds; mark in and out or take the last 5, 10 or 20 seconds, play at 100, 75, 50 or 25 %, and build a highlight reel. The replay is an input like any other.
 - **Tally in TSL UMD** 3.1 and 5.0 to multiviewers, monitor walls and tally controllers (TSL TallyMan among them), with input names as labels.
 - **Outputs**, any number at the same time, added and removed while running:
   - `decklink:<n>` — programme to SDI with embedded audio, in the programme format

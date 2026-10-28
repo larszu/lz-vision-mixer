@@ -8,6 +8,7 @@ import { Multiview } from './components/Multiview'
 import { OutputsPanel } from './components/OutputsPanel'
 import { MediaPanel } from './components/MediaPanel'
 import { OverlayPanel } from './components/OverlayPanel'
+import { ReplayPanel } from './components/ReplayPanel'
 import { SettingsPanel } from './components/SettingsPanel'
 import { ShowPanel } from './components/ShowPanel'
 import { ShortcutsDialog } from './components/ShortcutsDialog'
@@ -20,8 +21,8 @@ import { getLang, setLang, t } from './i18n'
 import type { State } from './types'
 
 type Theme = 'system' | 'dark' | 'light'
-type Tab = 'show' | 'graphics' | 'media' | 'vfa' | 'mics' | 'audio' | 'overlays' | 'outputs' | 'settings'
-const TABS: Tab[] = ['show', 'graphics', 'media', 'vfa', 'mics', 'audio', 'overlays', 'outputs', 'settings']
+type Tab = 'show' | 'graphics' | 'media' | 'replay' | 'vfa' | 'mics' | 'audio' | 'overlays' | 'outputs' | 'settings'
+const TABS: Tab[] = ['show', 'graphics', 'media', 'replay', 'vfa', 'mics', 'audio', 'overlays', 'outputs', 'settings']
 
 function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -208,6 +209,7 @@ export function App() {
   const tabLabels: Record<Tab, string> = {
     show: t('Show'),
     media: t('Media'),
+    replay: t('Replay'),
     graphics: t('Graphics'),
     vfa: t('VFA'),
     mics: t('Mics'),
@@ -220,6 +222,7 @@ export function App() {
     if (!state) return null
     if (x === 'show' && state.recording) return <i className="tab-dot live" aria-label={t('Recording')} />
     if (x === 'show' && state.runningMacro) return <i className="tab-dot on" aria-label={t('Macro running')} />
+    if (x === 'replay' && state.replay.playing) return <i className="tab-dot live" aria-label={t('Playing')} />
     if (x === 'overlays' && state.overlays.some((o) => o.onAir)) return <i className="tab-dot live" aria-label={t('On air')} />
     if (x === 'graphics' && state.graphics.layers.some((l) => l.status === 'playing')) return <i className="tab-dot live" aria-label={t('On air')} />
     if (x === 'vfa' && state.vfa.enabled) return <i className="tab-dot on" aria-label={t('On')} />
@@ -285,6 +288,7 @@ export function App() {
               <div className="tabpanel" role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`}>
                 {tab === 'show' && <ShowPanel state={state} />}
                 {tab === 'media' && <MediaPanel state={state} />}
+                {tab === 'replay' && <ReplayPanel state={state} />}
                 {tab === 'graphics' && <GraphicsPanel state={state} />}
                 {tab === 'vfa' && <VfaPanel state={state} />}
                 {tab === 'mics' && <MicsPanel state={state} />}

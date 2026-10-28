@@ -212,6 +212,18 @@ pub fn input(spec: &str, f: &Format, slot: usize, has: impl Fn(&str) -> bool) ->
                 spec.split("//").nth(1).unwrap_or(spec).split(['/', '?']).next().unwrap_or(spec).to_string(),
             )
         }
+        "replay" => {
+            // Fed by the mixer from a replay ring (appsrc); it holds its last frame at the end.
+            plan(
+                format!(
+                    "appsrc name=rsrc format=time is-live=false caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! decodebin ! {v} {}",
+                    silence(slot)
+                ),
+                false,
+                false,
+                "Replay".into(),
+            )
+        }
         "st2110" => bail!(
             "SMPTE ST 2110 input needs the Intel Media Transport Library GStreamer plugin; not wired up yet"
         ),
@@ -252,7 +264,11 @@ pub fn audio_chain(channel: &str) -> String {
 
 /// First available element of a list, with its settings for a given bitrate.
 fn h264(has: &impl Fn(&str) -> bool, kbps: u32, f: &Format) -> Result<String> {
-    let gop = (f.fps * 2.0).round() as u32;
+    h264_gop(has, kbps, (f.fps * 2.0).round() as u32)
+}
+
+/// H.264 encoder with a keyframe every `gop` frames (replay wants short GOPs).
+pub fn h264_gop(has: &impl Fn(&str) -> bool, kbps: u32, gop: u32) -> Result<String> {
     if has("vtenc_h264_hw") {
         return Ok(format!(
             "vtenc_h264_hw realtime=true allow-frame-reordering=false bitrate={kbps} max-keyframe-interval={gop}"

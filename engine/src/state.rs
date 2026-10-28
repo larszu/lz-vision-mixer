@@ -206,6 +206,7 @@ pub struct State {
     pub displays: Vec<String>,
     pub triggers: Vec<crate::triggers::Trigger>,
     pub aux: Vec<crate::buses::AuxBus>,
+    pub replay: crate::replay::ReplayState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,6 +228,14 @@ pub struct MediaFolders {
 pub enum StillSource {
     Slot(usize),
     Named(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayPoint {
+    In,
+    Out,
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +510,25 @@ pub enum Command {
     SetTally { targets: Vec<String> },
     SetTriggers { triggers: Vec<crate::triggers::Trigger> },
     SetAux { index: usize, source: Option<crate::buses::AuxSource>, muted: Option<bool> },
+    /// Replay: which inputs are recorded, how many seconds, which input plays replays.
+    #[serde(rename_all = "camelCase")]
+    SetReplay {
+        cameras: Option<Vec<usize>>,
+        buffer_s: Option<u64>,
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+        slot: Option<Option<usize>>,
+        speed: Option<f64>,
+    },
+    /// Mark in or out at this moment, or clear the marks.
+    ReplayMark { point: ReplayPoint },
+    /// Play a replay: between the marks, or the last `seconds`; camera = first by default.
+    ReplayPlay { camera: Option<usize>, speed: Option<f64>, seconds: Option<f64> },
+    ReplayStop,
+    /// Remember the marked stretch (or the last `seconds`) for the highlight reel.
+    ReplayAddClip { camera: Option<usize>, seconds: Option<f64> },
+    ReplayClearClips,
+    /// Play every remembered stretch, one after the other.
+    ReplayReel { speed: Option<f64> },
     /// Stream blanker: the aux bus shows a pause still (or black) and goes silent; off brings it back.
     AuxBlank { index: usize, on: bool, still: Option<String> },
     #[serde(rename_all = "camelCase")]

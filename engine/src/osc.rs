@@ -127,6 +127,11 @@ pub fn parse(addr: &str, args: &[OscType]) -> Option<Action> {
         }
         ["aux", i, "pause"] => cmd(Command::AuxBlank { index: i.parse().ok()?, on: true, still: args.first().and_then(text) }),
         ["aux", i, "resume"] => cmd(Command::AuxBlank { index: i.parse().ok()?, on: false, still: None }),
+        ["replay", "in"] => cmd(Command::ReplayMark { point: crate::state::ReplayPoint::In }),
+        ["replay", "out"] => cmd(Command::ReplayMark { point: crate::state::ReplayPoint::Out }),
+        ["replay", "play"] => cmd(Command::ReplayPlay { camera: None, speed: args.get(1).and_then(num), seconds: args.first().and_then(num) }),
+        ["replay", "stop"] => cmd(Command::ReplayStop),
+        ["replay", "reel"] => cmd(Command::ReplayReel { speed: args.first().and_then(num) }),
         ["show", "load"] => cmd(Command::LoadShow { name: args.first().and_then(text)? }),
         ["caption"] => Some(Action::Caption {
             text: args.first().and_then(text)?,
@@ -319,6 +324,10 @@ mod tests {
         );
         assert!(matches!(parse("/lzvm/timer/toggle", &[]), Some(Action::Cmd(Command::Timer { .. }))));
         assert_eq!(parse("/lzvm/timer/explode", &[]), None);
+        assert_eq!(
+            parse("/lzvm/replay/play", &[OscType::Float(5.0), OscType::Float(0.5)]),
+            Some(Action::Cmd(Command::ReplayPlay { camera: None, speed: Some(0.5), seconds: Some(5.0) }))
+        );
         assert_eq!(parse("/lzvm/aux/1/resume", &[]), Some(Action::Cmd(Command::AuxBlank { index: 1, on: false, still: None })));
         assert_eq!(
             parse("/lzvm/player/4/toggle", &[]),

@@ -156,6 +156,7 @@ struct Core {
     tally_targets: Vec<String>,
     triggers: Vec<crate::triggers::Trigger>,
     aux: Vec<crate::buses::AuxBus>,
+    replay: crate::replay::ReplayState,
     stills: Vec<prod::MediaFile>,
     clips: Vec<prod::MediaFile>,
     shows: Vec<String>,
@@ -266,6 +267,8 @@ struct Saved {
     triggers: Vec<crate::triggers::Trigger>,
     #[serde(default)]
     aux: Vec<crate::buses::AuxBus>,
+    #[serde(default)]
+    replay: Option<crate::replay::ReplayState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,6 +310,11 @@ pub struct Mixer {
     pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
     /// Label text drawn on each multiview tile.
     labels: Mutex<BTreeMap<usize, String>>,
+    /// Replay rings and their recorders, by camera input.
+    replay_rings: Arc<Mutex<BTreeMap<usize, crate::replay::Ring>>>,
+    replay_recs: Mutex<BTreeMap<usize, Runner>>,
+    /// What the replay input plays next: frames and speed; more for a reel.
+    replay_queue: Mutex<std::collections::VecDeque<(Vec<crate::replay::Frame>, f64)>>,
     /// Aux bus pipelines, by bus.
     aux_runners: Mutex<Vec<Option<Runner>>>,
     /// Stinger clip, prerolled and paused at its start, ready to go.
@@ -546,6 +554,7 @@ impl Mixer {
             tally_targets: Vec::new(),
             triggers: Vec::new(),
             aux: (1..=crate::buses::AUX_BUSES).map(crate::buses::AuxBus::new).collect(),
+            replay: Default::default(),
             stills: Vec::new(),
             clips: Vec::new(),
             shows: Vec::new(),
@@ -589,6 +598,9 @@ impl Mixer {
             web: Mutex::new(BTreeMap::new()),
             stinger: Mutex::new(None),
             aux_runners: Mutex::new((0..crate::buses::AUX_BUSES).map(|_| None).collect()),
+            replay_rings: Arc::new(Mutex::new(BTreeMap::new())),
+            replay_recs: Mutex::new(BTreeMap::new()),
+            replay_queue: Mutex::new(Default::default()),
             me: me.clone(),
         });
         mixer.rescan_media();
@@ -606,6 +618,7 @@ impl Mixer {
         for i in 1..=crate::buses::AUX_BUSES {
             mixer.start_aux(i);
         }
+        mixer.start_replay_recorders();
         mixer.watch_folders();
         mixer.watch_load();
         mixer.watch_players();
@@ -995,6 +1008,14 @@ impl Mixer {
             displays: self.displays.lock().unwrap().keys().cloned().collect(),
             triggers: c.triggers.clone(),
             aux: c.aux.clone(),
+            replay: {
+                let rings = self.replay_rings.lock().unwrap();
+                crate::replay::ReplayState {
+                    buffered_s: c.replay.cameras.iter().map(|n| (*n, rings.get(n).map(|r| r.span_ms() as f64 / 1000.0).unwrap_or(0.0))).collect(),
+                    now_ms: now_ms(),
+                    ..c.replay.clone()
+                }
+            },
         }
     }
 
@@ -1561,6 +1582,99 @@ impl Mixer {
                 self.start_aux(index);
                 self.apply_aux_mute();
             }
+            Command::SetReplay { cameras, buffer_s, slot, speed } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    if let Some(cams) = &cameras {
+                        for n in cams {
+                            c.si(*n)?;
+                        }
+                    }
+                    if let Some(Some(n)) = slot {
+                        c.si(n)?;
+                    }
+                    let r = &mut c.replay;
+                    let mut restart = false;
+                    if let Some(cams) = cameras {
+                        restart |= cams != r.cameras;
+                        r.cameras = cams;
+                    }
+                    if let Some(b) = buffer_s {
+                        r.buffer_s = b.clamp(5, 600);
+                    }
+                    if let Some(s) = slot {
+                        r.slot = s;
+                    }
+                    if let Some(v) = speed {
+                        r.speed = v.clamp(0.1, 2.0);
+                    }
+                    restart
+                };
+                if restart {
+                    self.start_replay_recorders();
+                }
+            }
+            Command::ReplayMark { point } => {
+                let mut c = self.core.lock().unwrap();
+                let now = now_ms();
+                match point {
+                    ReplayPoint::In => {
+                        c.replay.mark_in = Some(now);
+                        c.replay.mark_out = None;
+                    }
+                    ReplayPoint::Out => c.replay.mark_out = Some(now),
+                    ReplayPoint::Clear => {
+                        c.replay.mark_in = None;
+                        c.replay.mark_out = None;
+                    }
+                }
+            }
+            Command::ReplayPlay { camera, speed, seconds } => {
+                let (cam, from, to, speed) = self.replay_range(camera, seconds, speed)?;
+                let frames = self.replay_rings.lock().unwrap().get(&cam).map(|r| r.select(from, to)).unwrap_or_default();
+                if frames.is_empty() {
+                    bail!("nothing recorded there yet");
+                }
+                *self.replay_queue.lock().unwrap() = [(frames, speed)].into();
+                self.replay_next()?;
+            }
+            Command::ReplayStop => {
+                self.replay_queue.lock().unwrap().clear();
+                let pipeline = {
+                    let mut c = self.core.lock().unwrap();
+                    c.replay.playing = false;
+                    let slot = c.replay.slot;
+                    slot.and_then(|s| c.si(s).ok()).and_then(|i| c.slots[i].runner.as_ref().map(|r| r.pipeline.clone()))
+                };
+                // Stands on the current frame.
+                if let Some(p) = pipeline {
+                    let _ = p.set_state(gst::State::Paused);
+                }
+            }
+            Command::ReplayAddClip { camera, seconds } => {
+                let (cam, from, to, _) = self.replay_range(camera, seconds, None)?;
+                self.core.lock().unwrap().replay.clips.push(crate::replay::Clip { camera: cam, from_ms: from, to_ms: to });
+            }
+            Command::ReplayClearClips => self.core.lock().unwrap().replay.clips.clear(),
+            Command::ReplayReel { speed } => {
+                let (clips, speed) = {
+                    let c = self.core.lock().unwrap();
+                    (c.replay.clips.clone(), speed.unwrap_or(c.replay.speed).clamp(0.1, 2.0))
+                };
+                let rings = self.replay_rings.lock().unwrap();
+                let queue: std::collections::VecDeque<_> = clips
+                    .iter()
+                    .filter_map(|cl| rings.get(&cl.camera).map(|r| r.select(cl.from_ms, cl.to_ms)))
+                    .filter(|f| !f.is_empty())
+                    .map(|f| (f, speed))
+                    .collect();
+                drop(rings);
+                if queue.is_empty() {
+                    bail!("no clips in the reel (or they have left the buffer)");
+                }
+                *self.replay_queue.lock().unwrap() = queue;
+                self.replay_next()?;
+            }
             Command::SetTriggers { triggers } => {
                 if triggers.iter().any(|t| t.macro_number == 0) {
                     bail!("macro numbers start at 1");
@@ -1710,6 +1824,10 @@ impl Mixer {
             }
             if c.failsafe == Some(slot) {
                 c.failsafe = None;
+            }
+            c.replay.cameras.retain(|n| *n != slot);
+            if c.replay.slot == Some(slot) {
+                c.replay.slot = None;
             }
             for a in &mut c.aux {
                 if a.source == (crate::buses::AuxSource::Input { slot }) {
@@ -1867,9 +1985,10 @@ impl Mixer {
             c.slots[i].info.player = Some(Player::single(spec));
         }
         let media = c.slots[i].info.player.clone();
-        // A paused clip holds its frame: the mixer's reader must not fall back to black.
+        let replay = spec == "replay";
+        // A paused clip (or an ended replay) holds its frame: the mixer's reader must not fall back to black.
         if let Some(v) = self.main.by_name(&format!("vin{slot}")) {
-            v.set_property("timeout", if media.is_some() { u64::MAX } else { 1_000_000_000u64 });
+            v.set_property("timeout", if media.is_some() || replay { u64::MAX } else { 1_000_000_000u64 });
         }
         let started = match (prebuilt, &media) {
             (Some(p), _) => Runner::start_pipeline(p, false, false, on_event),
@@ -1889,8 +2008,24 @@ impl Mixer {
                     });
                     Runner::start_media(p, false, on_event, || EosAction::Hold)
                 }),
+            (None, None) if replay => gst::parse::launch(&plan.launch)
+                .map_err(anyhow::Error::from)
+                .and_then(|e| e.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline")))
+                .and_then(|p| {
+                    let me = self.me.clone();
+                    on_video_eos(&p, &format!("in{slot}"), move || {
+                        if let Some(m) = me.upgrade() {
+                            m.replay_ended(slot, epoch);
+                        }
+                    });
+                    Runner::start_media(p, false, on_event, || EosAction::Hold)
+                }),
             (None, None) => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
+        if let (Ok(r), true) = (&started, replay) {
+            let next = self.replay_queue.lock().unwrap().pop_front();
+            self.feed_replay(r, next);
+        }
         if let (Ok(r), Some(url)) = (&started, spec.strip_prefix("web:")) {
             // The core is locked here; the port and the message to the app come from elsewhere.
             let (me, pipeline, url) = (self.me.clone(), r.pipeline.clone(), url.to_string());
@@ -2581,6 +2716,8 @@ impl Mixer {
                         None => a.clone(),
                     })
                     .collect(),
+                // Marks and clips refer to this run's clock: not kept.
+                replay: Some(crate::replay::ReplayState { mark_in: None, mark_out: None, clips: vec![], ..c.replay.clone() }),
             }
         }
     }
@@ -2684,6 +2821,9 @@ impl Mixer {
             c.macros = saved.macros.into_iter().filter(|m| m.check().is_ok()).map(|m| (m.number, m)).collect();
             c.tally_targets = saved.tally_targets.into_iter().filter(|t| crate::tsl::parse_target(t).is_ok()).collect();
             c.triggers = saved.triggers;
+            if let Some(r) = saved.replay {
+                c.replay = r;
+            }
             for a in saved.aux {
                 if let Some(slot) = c.aux.get_mut(a.index.wrapping_sub(1)) {
                     *slot = a;
@@ -3600,6 +3740,138 @@ impl Mixer {
         drop(c);
         self.apply_overlay(&nums, &snap);
         Ok(())
+    }
+
+    // ── instant replay ──────────────────────────────────────────────────
+
+    /// One recorder per replay camera, each into its ring.
+    fn start_replay_recorders(&self) {
+        let (cams, keep_ms) = {
+            let c = self.core.lock().unwrap();
+            (c.replay.cameras.clone(), c.replay.buffer_s * 1000)
+        };
+        let old: Vec<Runner> = std::mem::take(&mut *self.replay_recs.lock().unwrap()).into_values().collect();
+        for r in old {
+            r.stop();
+        }
+        self.replay_rings.lock().unwrap().retain(|n, _| cams.contains(n));
+        // A keyframe every 10 frames: a replay can start within 0.2 s of its mark.
+        let Ok(enc) = specs::h264_gop(&has, 20000, 10) else {
+            tracing::error!("replay: no H.264 encoder");
+            return;
+        };
+        for n in cams {
+            let launch = format!(
+                "intervideosrc channel=in{n} ! {} ! queue ! videoconvert ! {enc} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=rs sync=false",
+                self.format.caps(VIDEO_FORMAT)
+            );
+            let runner = match Runner::start(&launch, false, false, move |ev| {
+                if let Event::Error(e) = ev {
+                    tracing::error!("replay recorder {n}: {e}");
+                }
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("replay recorder {n}: {e:#}");
+                    continue;
+                }
+            };
+            if let Some(sink) = runner.pipeline.by_name("rs").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) {
+                let rings = self.replay_rings.clone();
+                sink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(move |s| {
+                            let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                            if let Some(buf) = sample.buffer() {
+                                if let Ok(map) = buf.map_readable() {
+                                    let f = crate::replay::Frame {
+                                        at_ms: now_ms(),
+                                        pts: buf.pts().map(|t| t.nseconds()).unwrap_or(0),
+                                        duration: buf.duration().map(|t| t.nseconds()).unwrap_or(20_000_000),
+                                        key: !buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                                        data: Bytes::copy_from_slice(map.as_slice()),
+                                    };
+                                    rings.lock().unwrap().entry(n).or_default().push(f, keep_ms);
+                                }
+                            }
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+            }
+            self.replay_recs.lock().unwrap().insert(n, runner);
+        }
+    }
+
+    /// Camera and stretch for a replay: the marks, or the last seconds.
+    fn replay_range(&self, camera: Option<usize>, seconds: Option<f64>, speed: Option<f64>) -> Result<(usize, u64, u64, f64)> {
+        let c = self.core.lock().unwrap();
+        let r = &c.replay;
+        let cam = camera.or_else(|| r.cameras.first().copied()).ok_or_else(|| anyhow!("no replay camera set"))?;
+        if !r.cameras.contains(&cam) {
+            bail!("input {cam} is not recorded for replay");
+        }
+        let now = now_ms();
+        let (from, to) = match (seconds, r.mark_in) {
+            (Some(s), _) => (now.saturating_sub((s.clamp(0.5, 600.0) * 1000.0) as u64), now),
+            (None, Some(i)) => (i, r.mark_out.unwrap_or(now)),
+            (None, None) => (now.saturating_sub(10_000), now),
+        };
+        Ok((cam, from, to, speed.unwrap_or(r.speed).clamp(0.1, 2.0)))
+    }
+
+    /// Starts the next queued replay on the replay input.
+    fn replay_next(&self) -> Result<()> {
+        let slot = {
+            let mut c = self.core.lock().unwrap();
+            let s = c.replay.slot.ok_or_else(|| anyhow!("choose the input that plays replays"))?;
+            c.si(s)?;
+            c.replay.playing = true;
+            s
+        };
+        self.set_input(slot, Some("replay".into()), None)
+    }
+
+    /// Pushes a replay's frames into the replay input, stretched for slow motion.
+    fn feed_replay(&self, r: &Runner, next: Option<(Vec<crate::replay::Frame>, f64)>) {
+        let Some(src) = r.pipeline.by_name("rsrc").and_then(|e| e.downcast::<gst_app::AppSrc>().ok()) else { return };
+        let Some((frames, speed)) = next else {
+            let _ = src.end_of_stream();
+            return;
+        };
+        std::thread::spawn(move || {
+            for (f, (pts, dur)) in frames.iter().zip(crate::replay::restamp(&frames, speed)) {
+                let mut buf = gst::Buffer::from_slice(f.data.clone());
+                {
+                    let b = buf.get_mut().unwrap();
+                    b.set_pts(gst::ClockTime::from_nseconds(pts));
+                    b.set_duration(gst::ClockTime::from_nseconds(dur.max(1)));
+                    if !f.key {
+                        b.set_flags(gst::BufferFlags::DELTA_UNIT);
+                    }
+                }
+                if src.push_buffer(buf).is_err() {
+                    return;
+                }
+            }
+            let _ = src.end_of_stream();
+        });
+    }
+
+    /// A replay reached its end: the next of a reel, or stand on the last frame.
+    fn replay_ended(&self, slot: usize, epoch: u64) {
+        {
+            let c = self.core.lock().unwrap();
+            if c.si(slot).ok().map(|i| c.slots[i].epoch) != Some(epoch) {
+                return;
+            }
+        }
+        if !self.replay_queue.lock().unwrap().is_empty() {
+            let _ = self.replay_next();
+        } else {
+            self.core.lock().unwrap().replay.playing = false;
+        }
+        self.notify();
     }
 
     // ── aux buses ───────────────────────────────────────────────────────

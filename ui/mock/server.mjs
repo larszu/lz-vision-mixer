@@ -103,6 +103,7 @@ const state = {
   tallyTargets: [],
   displays: [],
   triggers: [{ event: 'program', input: 5, macro: 1, enabled: true }],
+  replay: { cameras: [1, 2], bufferS: 60, slot: 8, markIn: null, markOut: null, speed: 1, clips: [], playing: false, bufferedS: [[1, 60], [2, 60]], nowMs: 0 },
   aux: [
     { index: 1, source: { kind: 'program' }, muted: false, resume: null },
     { index: 2, source: { kind: 'clean' }, muted: false, resume: null },
@@ -839,6 +840,32 @@ function apply(c) {
       break
     case 'setFailsafe':
       state.failsafe = c.slot
+      break
+    case 'setReplay':
+      for (const k of ['cameras', 'bufferS', 'slot', 'speed']) if (k in c) state.replay[k] = c[k]
+      break
+    case 'replayMark':
+      state.replay.nowMs = Date.now()
+      if (c.point === 'in') Object.assign(state.replay, { markIn: Date.now(), markOut: null })
+      else if (c.point === 'out') state.replay.markOut = Date.now()
+      else Object.assign(state.replay, { markIn: null, markOut: null })
+      break
+    case 'replayPlay':
+    case 'replayReel':
+      state.replay.playing = true
+      setTimeout(() => {
+        state.replay.playing = false
+        pushState()
+      }, 2000)
+      break
+    case 'replayStop':
+      state.replay.playing = false
+      break
+    case 'replayAddClip':
+      state.replay.clips.push({ camera: c.camera ?? 1, fromMs: 0, toMs: 1000 })
+      break
+    case 'replayClearClips':
+      state.replay.clips = []
       break
     case 'setAux': {
       const a = state.aux.find((x) => x.index === c.index)
