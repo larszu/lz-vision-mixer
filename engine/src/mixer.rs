@@ -104,6 +104,7 @@ struct OverlayRt {
 struct OutputRt {
     out: Output,
     runner: Option<Runner>,
+    route: crate::buses::Route,
     /// Its own branch of the programme audio: an inter-audio channel hands
     /// every sample to one reader only, so outputs cannot share one.
     tap: Option<gst::Bin>,
@@ -154,6 +155,7 @@ struct Core {
     failsafe: Option<usize>,
     tally_targets: Vec<String>,
     triggers: Vec<crate::triggers::Trigger>,
+    aux: Vec<crate::buses::AuxBus>,
     stills: Vec<prod::MediaFile>,
     clips: Vec<prod::MediaFile>,
     shows: Vec<String>,
@@ -262,6 +264,8 @@ struct Saved {
     tally_targets: Vec<String>,
     #[serde(default)]
     triggers: Vec<crate::triggers::Trigger>,
+    #[serde(default)]
+    aux: Vec<crate::buses::AuxBus>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,6 +307,8 @@ pub struct Mixer {
     pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
     /// Label text drawn on each multiview tile.
     labels: Mutex<BTreeMap<usize, String>>,
+    /// Aux bus pipelines, by bus.
+    aux_runners: Mutex<Vec<Option<Runner>>>,
     /// Stinger clip, prerolled and paused at its start, ready to go.
     stinger: Mutex<Option<Runner>>,
     /// Web inputs: input → (URL, frame port) the graphics app renders into.
@@ -341,7 +347,8 @@ fn main_launch(f: &Format) -> String {
     let leaky = "queue leaky=downstream max-size-buffers=3";
     let lvl = "interval=100000000 post-messages=true";
     let mut s = format!(
-        "compositor name=pgm background=black ! {caps} ! queue ! gfx.sink_0 \
+        "compositor name=pgm background=black ! {caps} ! tee name=cleant ! queue ! gfx.sink_0 \
+         cleant. ! {leaky} ! intervideosink channel=clean sync=false \
          compositor name=gfx background=black ! {caps_a} ! videoconvert ! {caps} ! queue ! tee name=pgmt \
          pgmt. ! queue ! intervideosink channel=pgm sync=false \
          pgmt. ! {leaky} ! {mv_rate} ! mv.sink_0 \
@@ -391,7 +398,8 @@ fn slot_branch(f: &Format, n: usize) -> String {
          t{n}. ! valve name=v_tr_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzwipe name=w_{n} ! queue name=q_tr_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 20\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
-         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! tee name=at{n} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n} \
+         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! tee name=at{n} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! tee name=pt{n} ! queue name=q_audio_{n} \
+         pt{n}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=apost{n} sync=false async=false \
          at{n}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=aiso{n} sync=false async=false",
         ov(1),
         ov(2)
@@ -430,7 +438,8 @@ fn inset(a: (i32, i32, i32, i32), b: i32) -> (i32, i32, i32, i32) {
 fn mic_branch(m: usize) -> String {
     let lvl = "interval=100000000 post-messages=true";
     format!(
-        "interaudiosrc channel=mic{m} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=micpre{m} {lvl} ! volume name=micvol{m} volume=0 ! level name=miclvl{m} {lvl} ! queue name=q_mic_{m}"
+        "interaudiosrc channel=mic{m} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=micpre{m} {lvl} ! volume name=micvol{m} volume=0 ! level name=miclvl{m} {lvl} ! tee name=mt{m} ! queue name=q_mic_{m} \
+         mt{m}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=mpost{m} sync=false async=false"
     )
 }
 
@@ -536,6 +545,7 @@ impl Mixer {
             failsafe: None,
             tally_targets: Vec::new(),
             triggers: Vec::new(),
+            aux: (1..=crate::buses::AUX_BUSES).map(crate::buses::AuxBus::new).collect(),
             stills: Vec::new(),
             clips: Vec::new(),
             shows: Vec::new(),
@@ -578,6 +588,7 @@ impl Mixer {
             last_frame: Arc::new(Mutex::new(BTreeMap::new())),
             web: Mutex::new(BTreeMap::new()),
             stinger: Mutex::new(None),
+            aux_runners: Mutex::new((0..crate::buses::AUX_BUSES).map(|_| None).collect()),
             me: me.clone(),
         });
         mixer.rescan_media();
@@ -591,6 +602,9 @@ impl Mixer {
         mixer.restore();
         for l in 1..=GFX_LAYERS {
             mixer.start_frames(l);
+        }
+        for i in 1..=crate::buses::AUX_BUSES {
+            mixer.start_aux(i);
         }
         mixer.watch_folders();
         mixer.watch_load();
@@ -879,7 +893,7 @@ impl Mixer {
 
     /// Stops the key bus when no key output needs it any more.
     fn keybus_down_if_unused(&self) {
-        let used = self.core.lock().unwrap().outputs.iter().any(|o| specs::uses_key_bus(&o.out.spec));
+        let used = self.core.lock().unwrap().outputs.iter().any(|o| specs::uses_key_bus(o.out.spec.split('#').next().unwrap_or_default()));
         if !used {
             if let Some(kb) = self.keybus.lock().unwrap().take() {
                 kb.runner.stop();
@@ -980,6 +994,7 @@ impl Mixer {
             tally_targets: c.tally_targets.clone(),
             displays: self.displays.lock().unwrap().keys().cloned().collect(),
             triggers: c.triggers.clone(),
+            aux: c.aux.clone(),
         }
     }
 
@@ -1501,6 +1516,51 @@ impl Mixer {
                     self.start_item(slot, 0, false)?;
                 }
             }
+            Command::SetAux { index, source, muted } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    if let Some(crate::buses::AuxSource::Input { slot }) = &source {
+                        c.si(*slot)?;
+                    }
+                    let a = c.aux.get_mut(index.wrapping_sub(1)).ok_or_else(|| anyhow!("aux bus must be 1..{}", crate::buses::AUX_BUSES))?;
+                    if let Some(m) = muted {
+                        a.muted = m;
+                    }
+                    match source {
+                        Some(s) if s != a.source => {
+                            a.source = s;
+                            a.resume = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if restart {
+                    self.start_aux(index);
+                }
+                self.apply_aux_mute();
+            }
+            Command::AuxBlank { index, on, still } => {
+                {
+                    let mut c = self.core.lock().unwrap();
+                    let a = c.aux.get_mut(index.wrapping_sub(1)).ok_or_else(|| anyhow!("aux bus must be 1..{}", crate::buses::AUX_BUSES))?;
+                    if on {
+                        if a.resume.is_none() {
+                            a.resume = Some((a.source.clone(), a.muted));
+                        }
+                        a.source = match still.filter(|s| !s.trim().is_empty()) {
+                            Some(name) => crate::buses::AuxSource::Still { name },
+                            None => crate::buses::AuxSource::Black,
+                        };
+                        a.muted = true;
+                    } else if let Some((src, muted)) = a.resume.take() {
+                        a.source = src;
+                        a.muted = muted;
+                    }
+                }
+                self.start_aux(index);
+                self.apply_aux_mute();
+            }
             Command::SetTriggers { triggers } => {
                 if triggers.iter().any(|t| t.macro_number == 0) {
                     bail!("macro numbers start at 1");
@@ -1623,6 +1683,7 @@ impl Mixer {
     }
 
     fn remove_input(&self, slot: usize) -> Result<()> {
+        let mut aux_back = Vec::new();
         let rt = {
             let mut c = self.core.lock().unwrap();
             let i = c.si(slot)?;
@@ -1650,6 +1711,12 @@ impl Mixer {
             if c.failsafe == Some(slot) {
                 c.failsafe = None;
             }
+            for a in &mut c.aux {
+                if a.source == (crate::buses::AuxSource::Input { slot }) {
+                    a.source = crate::buses::AuxSource::Program;
+                    aux_back.push(a.index);
+                }
+            }
             c.vfa.cfg.rules.retain(|r| r.camera != slot && r.source != format!("slot:{slot}"));
             rt
         };
@@ -1660,6 +1727,9 @@ impl Mixer {
             self.remove_branch(bin);
         }
         self.web_stopped(slot);
+        for i in aux_back {
+            self.start_aux(i);
+        }
         let c = self.core.lock().unwrap();
         self.apply_tiles(&c);
         self.apply_program(&c);
@@ -2107,7 +2177,8 @@ impl Mixer {
         });
     }
 
-    fn add_output(&self, spec: String) -> Result<()> {
+    fn add_output(&self, full_spec: String) -> Result<()> {
+        let (spec, route, audio_route) = crate::buses::split_routing(&full_spec)?;
         let display = specs::display_name(&spec);
         if let Some(d) = &display {
             if self.displays.lock().unwrap().contains_key(d) {
@@ -2134,13 +2205,36 @@ impl Mixer {
             }
             None => None,
         };
-        let plan = match device_pipeline {
+        // Mix-minus: the programme sound without one input, mixed in the output itself.
+        let minus = match audio_route {
+            crate::buses::AudioRoute::Program => None,
+            crate::buses::AudioRoute::MinusInput(n) => {
+                let c = self.core.lock().unwrap();
+                c.si(n)?;
+                if c.outputs.iter().any(|o| o.out.spec.contains("#audio=minus:")) {
+                    bail!("one mix-minus output at a time");
+                }
+                let inputs = c.slot_numbers();
+                let mics: Vec<usize> = c.mics.iter().map(|m| m.info.mic).collect();
+                Some(crate::buses::minus_audio(&inputs, &mics, n, specs::INTER_AUDIO, specs::AUDIO_CAPS))
+            }
+        };
+        let audio_head = match &minus {
+            Some((head, _)) => head.clone(),
+            None => specs::audio_chain(&audio),
+        };
+        let mut plan = match device_pipeline {
             Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
             None => match spec.strip_prefix("iso:") {
                 Some(folder) => self.iso_plan(folder, &audio)?,
-                None => specs::output(&spec, &self.format, has, &audio)?,
+                None => specs::output(&spec, &self.format, has, &audio_head, &route.channel())?,
             },
         };
+        if let Some((_, branches)) = &minus {
+            if plan.launch.contains("audiomixer name=mm") {
+                plan.launch.push_str(branches);
+            }
+        }
         if specs::uses_key_bus(&spec) {
             self.keybus_up()?;
         }
@@ -2150,10 +2244,12 @@ impl Mixer {
             None
         };
         self.core.lock().unwrap().outputs.push(OutputRt {
-            out: Output { id: id.clone(), spec: spec.clone(), status: OutputStatus::Starting, error: None },
+            out: Output { id: id.clone(), spec: full_spec.clone(), status: OutputStatus::Starting, error: None },
             runner: None,
+            route: route.clone(),
             tap,
         });
+        self.apply_aux_mute();
         let me = self.me.clone();
         let id2 = id.clone();
         let on_event = move |ev| {
@@ -2226,7 +2322,7 @@ impl Mixer {
     /// A branch of the programme audio into its own inter-audio channel.
     fn add_audio_tap(&self, channel: &str) -> Result<gst::Bin> {
         let bin = gst::parse::bin_from_description(
-            &format!("queue leaky=downstream max-size-buffers=50 ! interaudiosink channel={channel} sync=false async=false"),
+            &format!("queue leaky=downstream max-size-buffers=50 ! volume name=tapvol ! interaudiosink channel={channel} sync=false async=false"),
             true,
         )?;
         self.main.add(&bin)?;
@@ -2320,7 +2416,7 @@ impl Mixer {
         if let Some(t) = rt.tap {
             self.remove_audio_tap(t);
         }
-        if let Some(d) = specs::display_name(&rt.out.spec) {
+        if let Some(d) = specs::display_name(rt.out.spec.split('#').next().unwrap_or_default()) {
             self.displays.lock().unwrap().remove(&d);
             self.push_displays();
         }
@@ -2476,6 +2572,15 @@ impl Mixer {
                 failsafe: c.failsafe,
                 tally_targets: c.tally_targets.clone(),
                 triggers: c.triggers.clone(),
+                aux: c
+                    .aux
+                    .iter()
+                    .map(|a| match &a.resume {
+                        // Kept un-blanked: after a restart the bus is back on its source.
+                        Some((src, muted)) => crate::buses::AuxBus { source: src.clone(), muted: *muted, resume: None, ..a.clone() },
+                        None => a.clone(),
+                    })
+                    .collect(),
             }
         }
     }
@@ -2579,6 +2684,11 @@ impl Mixer {
             c.macros = saved.macros.into_iter().filter(|m| m.check().is_ok()).map(|m| (m.number, m)).collect();
             c.tally_targets = saved.tally_targets.into_iter().filter(|t| crate::tsl::parse_target(t).is_ok()).collect();
             c.triggers = saved.triggers;
+            for a in saved.aux {
+                if let Some(slot) = c.aux.get_mut(a.index.wrapping_sub(1)) {
+                    *slot = a;
+                }
+            }
             if saved.costs.is_some() {
                 self.model.lock().unwrap().prior = saved.costs;
             }
@@ -3490,6 +3600,56 @@ impl Mixer {
         drop(c);
         self.apply_overlay(&nums, &snap);
         Ok(())
+    }
+
+    // ── aux buses ───────────────────────────────────────────────────────
+
+    /// (Re)starts aux bus `index` on its current source.
+    fn start_aux(&self, index: usize) {
+        let src = {
+            let c = self.core.lock().unwrap();
+            let Some(a) = c.aux.get(index - 1) else { return };
+            a.source.clone()
+        };
+        let still_uri = match &src {
+            crate::buses::AuxSource::Still { name } => self
+                .still_path(name)
+                .and_then(|p| gst::glib::filename_to_uri(&p, None).ok())
+                .map(|u| u.to_string()),
+            _ => None,
+        };
+        let src = match (&src, &still_uri) {
+            // A still that is gone: black rather than nothing.
+            (crate::buses::AuxSource::Still { .. }, None) => crate::buses::AuxSource::Black,
+            _ => src,
+        };
+        let launch = crate::buses::launch(index, &src, &self.format.caps(VIDEO_FORMAT), still_uri.as_deref());
+        let old = self.aux_runners.lock().unwrap()[index - 1].take();
+        if let Some(r) = old {
+            r.stop();
+        }
+        match Runner::start(&launch, false, false, move |ev| {
+            if let Event::Error(e) = ev {
+                tracing::error!("aux {index}: {e}");
+            }
+        }) {
+            Ok(r) => self.aux_runners.lock().unwrap()[index - 1] = Some(r),
+            Err(e) => tracing::error!("aux {index}: {e:#}"),
+        }
+    }
+
+    /// Outputs on a muted aux bus send silence.
+    fn apply_aux_mute(&self) {
+        let c = self.core.lock().unwrap();
+        for o in &c.outputs {
+            let muted = match &o.route {
+                crate::buses::Route::Aux(i) => c.aux.get(i - 1).is_some_and(|a| a.muted),
+                _ => false,
+            };
+            if let Some(v) = o.tap.as_ref().and_then(|t| t.by_name("tapvol")) {
+                v.set_property("volume", if muted { 0.0f64 } else { 1.0 });
+            }
+        }
     }
 
     // ── stinger ─────────────────────────────────────────────────────────

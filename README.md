@@ -43,6 +43,7 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
 - **Stills and clips**: one frame of any input, the preview or the programme into the stills store; stills and clips from their folders on any input. Files dropped into the folders show up by themselves.
 - **Fail-safe input**: if the programme source fails, ends, or freezes for two seconds, this input goes on air by itself.
 - **Web pages as inputs** (`web:<url>`): social walls, scores, clocks — rendered by the graphics app.
+- **Aux buses, clean feed, stream blanker, mix-minus**: outputs can send a bus of their own (programme, clean feed without overlays and graphics, any input, a still), the stream can go to a pause picture without sound while the room goes on, and a remote guest can get the programme sound without themselves.
 - **Tally in TSL UMD** 3.1 and 5.0 to multiviewers, monitor walls and tally controllers (TSL TallyMan among them), with input names as labels.
 - **Outputs**, any number at the same time, added and removed while running:
   - `decklink:<n>` — programme to SDI with embedded audio, in the programme format

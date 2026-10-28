@@ -3,6 +3,7 @@ import { pickPath, send } from '../client'
 import { OUTPUT_PRESETS, audioOutputSpec, needMet, specNeed } from '../helpers'
 import { needLabel, t } from '../i18n'
 import type { Output, State } from '../types'
+import { AuxBuses } from './AuxBuses'
 import { KeyOutputs } from './KeyOutputs'
 import { Icon, Panel, StatusSign } from './ui'
 
@@ -14,6 +15,8 @@ function outputStatus(o: Output) {
 
 export function OutputsPanel({ state }: { state: State }) {
   const [spec, setSpec] = useState('')
+  const [src, setSrc] = useState('pgm')
+  const [audio, setAudio] = useState('pgm')
   const [picking, setPicking] = useState(false)
   const recording = spec.trim().startsWith('record:')
   const iso = spec.trim().startsWith('iso:')
@@ -30,7 +33,9 @@ export function OutputsPanel({ state }: { state: State }) {
   const add = () => {
     const s = spec.trim()
     if (!s) return
-    send({ cmd: 'addOutput', spec: s })
+    // Routing suffixes (docs/api.md): picture from a bus, sound without one input.
+    const routed = `${s}${src !== 'pgm' && !s.includes('#src=') ? `#src=${src}` : ''}${audio !== 'pgm' && !s.includes('#audio=') ? `#audio=${audio}` : ''}`
+    send({ cmd: 'addOutput', spec: routed })
     setSpec('')
   }
   return (
@@ -84,6 +89,31 @@ export function OutputsPanel({ state }: { state: State }) {
           {t('Add output')}
         </button>
       </form>
+      <div className="row">
+        <label className="field field-sm">
+          <span>{t('Picture')}</span>
+          <select value={src} onChange={(e) => setSrc(e.target.value)}>
+            <option value="pgm">{t('Program')}</option>
+            <option value="clean">{t('Clean feed')}</option>
+            {state.aux.map((a) => (
+              <option key={a.index} value={`aux${a.index}`}>
+                Aux {a.index}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field field-sm">
+          <span>{t('Sound')}</span>
+          <select value={audio} onChange={(e) => setAudio(e.target.value)}>
+            <option value="pgm">{t('Program')}</option>
+            {state.slots.map((s) => (
+              <option key={s.slot} value={`minus:${s.slot}`}>
+                {t('Mix-minus without')} {s.slot} {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {need && !needMet(need, caps) && <p className="hint hint-warn">{needLabel(need)}</p>}
       {iso && <p className="hint">{t('Every input with a source and the programme, each into its own file in this folder, started and stopped together.')}</p>}
       <div className="presets" role="group" aria-label={t('Presets')}>
@@ -106,6 +136,7 @@ export function OutputsPanel({ state }: { state: State }) {
           )
         })}
       </div>
+      <AuxBuses state={state} />
       <KeyOutputs state={state} />
       <div className="audio-outs">
         <div className="audio-outs-head">

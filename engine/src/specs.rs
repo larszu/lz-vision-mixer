@@ -245,7 +245,8 @@ fn video_in(f: &Format, channel: &str) -> String {
     format!("intervideosrc channel={channel} ! {} ! queue", f.caps(VIDEO_FORMAT))
 }
 
-fn audio_in(channel: &str) -> String {
+/// Head of an output's audio chain reading an inter-audio channel.
+pub fn audio_chain(channel: &str) -> String {
     format!("interaudiosrc channel={channel} {INTER_AUDIO} ! {AUDIO_CAPS} ! queue")
 }
 
@@ -327,7 +328,9 @@ pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
-pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -> Result<OutputPlan> {
+/// `audio` is the head of the audio chain (see `audio_chain`), `video` the
+/// inter-video channel of the picture (programme, clean feed or an aux bus).
+pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str, video: &str) -> Result<OutputPlan> {
     let (kind, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let plan = |launch: String, needs_eos| Ok(OutputPlan { launch, needs_eos });
     match kind {
@@ -338,7 +341,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
             let n: u32 = rest.parse().map_err(|_| anyhow::anyhow!("{kind}:<device number>"))?;
             let mode = f.decklink_mode();
             let video = if kind == "decklink" {
-                video_in(f, "pgm")
+                video_in(f, video)
             } else {
                 // The multiview runs at 1280×720/25; scale it up to the output mode.
                 format!(
@@ -349,7 +352,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
             plan(
                 format!(
                     "{video} ! videoconvert ! decklinkvideosink device-number={n} mode={mode} {} ! audioconvert ! decklinkaudiosink device-number={n}",
-                    audio_in(audio)
+                    audio.to_string()
                 ),
                 false,
             )
@@ -363,8 +366,8 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
                 format!(
                     "ndisinkcombiner name=c ! ndisink ndi-name={} {} ! videoconvert ! video/x-raw,format=UYVY ! c.video {} ! audioconvert ! c.audio",
                     q(name),
-                    video_in(f, "pgm"),
-                    audio_in(audio)
+                    video_in(f, video),
+                    audio.to_string()
                 ),
                 false,
             )
@@ -377,9 +380,9 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
                 format!(
                     "mpegtsmux name=m alignment=7 ! srtsink uri={} wait-for-connection=false {} ! videoconvert ! {} ! h264parse config-interval=-1 ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                     q(spec),
-                    video_in(f, "pgm"),
+                    video_in(f, video),
                     h264(&has, 6000, f)?,
-                    audio_in(audio),
+                    audio.to_string(),
                     aac(&has)?
                 ),
                 false,
@@ -389,9 +392,9 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
             format!(
                 "flvmux name=m streamable=true ! rtmp2sink location={} {} ! videoconvert ! {} ! h264parse ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                 q(spec),
-                video_in(f, "pgm"),
+                video_in(f, video),
                 h264(&has, 6000, f)?,
-                audio_in(audio),
+                audio.to_string(),
                 aac(&has)?
             ),
             false,
@@ -413,8 +416,8 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
                     format!(
                         "qtmux name=m ! filesink location={} {} ! {prores} ! queue ! m. {} ! audioconvert ! audio/x-raw,format=S24LE ! queue ! m.",
                         q(rest),
-                        video_in(f, "pgm"),
-                        audio_in(audio)
+                        video_in(f, video),
+                        audio.to_string()
                     ),
                     true,
                 )
@@ -426,9 +429,9 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
                     format!(
                         "mp4mux name=m reserved-max-duration=43200000000000 reserved-moov-update-period=5000000000 ! filesink location={} {} ! videoconvert ! {} ! h264parse ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                         q(rest),
-                        video_in(f, "pgm"),
+                        video_in(f, video),
                         h264(&has, 20000, f)?,
-                        audio_in(audio),
+                        audio.to_string(),
                         aac(&has)?
                     ),
                     true,
@@ -438,7 +441,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -
         "display" | "display-mv" => {
             display_check(rest)?;
             let video = if kind == "display" {
-                video_in(f, "pgm")
+                video_in(f, video)
             } else {
                 format!("intervideosrc channel=mv ! video/x-raw,format={VIDEO_FORMAT},width=1280,height=720,framerate=25/1 ! queue")
             };
@@ -578,7 +581,7 @@ mod tests {
     fn missing_plugins_are_reported_not_attempted() {
         let f = Format::parse("1080p50").unwrap();
         assert!(input("decklink:0", &f, 1, none).unwrap_err().to_string().contains("DeckLink"));
-        assert!(output("ndi:x", &f, none, "pgma").is_err());
+        assert!(output("ndi:x", &f, none, &audio_chain("pgma"), "pgm").is_err());
     }
 
     #[test]
@@ -589,7 +592,7 @@ mod tests {
     #[test]
     fn decklink_output_uses_the_mixer_mode() {
         let f = Format::parse("1080p59.94").unwrap();
-        let p = output("decklink:1", &f, all, "pgma").unwrap();
+        let p = output("decklink:1", &f, all, &audio_chain("pgma"), "pgm").unwrap();
         assert!(p.launch.contains("device-number=1 mode=1080p5994"));
     }
 
@@ -618,7 +621,7 @@ mod tests {
     fn key_outputs_parse() {
         use crate::keyer::KeySignal;
         let f = Format::parse("1080p50").unwrap();
-        let p = output("key:fill:decklink:1", &f, all, "pgma").unwrap();
+        let p = output("key:fill:decklink:1", &f, all, &audio_chain("pgma"), "pgm").unwrap();
         assert!(p.launch.contains("channel=key") && p.launch.contains("lzkeyout") && p.launch.contains("device-number=1"));
         assert_eq!(key_signal("key:fill:decklink:1"), Some(KeySignal::FILL));
         assert_eq!(key_signal("key:luma:40:display:wall"), Some(KeySignal::Over { color: [0, 0, 0], lift: 40 }));
@@ -627,21 +630,21 @@ mod tests {
         assert_eq!(display_name("key:key:display:matte").as_deref(), Some("matte"));
         assert_eq!(display_name("display:hdmi2").as_deref(), Some("hdmi2"));
         assert_eq!(display_name("decklink:1"), None);
-        assert!(output("key:glow:display:x", &f, all, "pgma").is_err());
-        assert!(output("key:fill", &f, all, "pgma").is_err());
-        assert!(output("display:bad name", &f, all, "pgma").is_err());
-        let p = output("decklink-key:0", &f, all, "pgma").unwrap();
+        assert!(output("key:glow:display:x", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        assert!(output("key:fill", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        assert!(output("display:bad name", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        let p = output("decklink-key:0", &f, all, &audio_chain("pgma"), "pgm").unwrap();
         assert!(p.launch.contains("keyer-mode=external") && p.launch.contains("BGRA"));
         assert!(uses_key_bus("ndi-alpha:Gfx") && !uses_key_bus("display:x"));
-        let p = output("display-mv:wall", &f, all, "pgma").unwrap();
+        let p = output("display-mv:wall", &f, all, &audio_chain("pgma"), "pgm").unwrap();
         assert!(p.launch.contains("channel=mv") && p.launch.contains("appsink name=disp"));
     }
 
     #[test]
     fn every_output_reads_its_own_audio() {
         let f = Format::parse("1080p50").unwrap();
-        let p = output("record:/tmp/x.mp4", &f, all, "pgma_o7").unwrap();
-        assert!(p.launch.contains("interaudiosrc channel=pgma_o7"));
+        let p = output("record:/tmp/x.mp4", &f, all, &audio_chain("pgma_o7"), "aux1").unwrap();
+        assert!(p.launch.contains("interaudiosrc channel=pgma_o7") && p.launch.contains("intervideosrc channel=aux1 "));
     }
 
     #[test]

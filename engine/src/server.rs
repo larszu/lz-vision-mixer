@@ -48,6 +48,8 @@ pub fn router(mixer: Shared) -> Router {
         .route("/api/still/program", get(|s| shortcut(s, json!({"cmd":"captureStill","source":"program"}))))
         .route("/api/still/{slot}", get(|s, Path(n): Path<usize>| shortcut(s, json!({"cmd":"captureStill","source":n}))))
         .route("/api/player/{slot}/{action}", get(|s, Path((n, a)): Path<(usize, String)>| shortcut(s, json!({"cmd":"transport","slot":n,"action":a}))))
+        .route("/api/aux/{i}/pause", get(|s, Path(i): Path<usize>| shortcut(s, json!({"cmd":"auxBlank","index":i,"on":true}))))
+        .route("/api/aux/{i}/resume", get(|s, Path(i): Path<usize>| shortcut(s, json!({"cmd":"auxBlank","index":i,"on":false}))))
         .route("/api/timer/{action}", get(|s, Path(a): Path<String>| shortcut(s, json!({"cmd":"timer","action":a}))))
         .route("/api/pick", post(pick))
         .route("/renderer", get(renderer_ws))

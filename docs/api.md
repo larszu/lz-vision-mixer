@@ -323,6 +323,18 @@ Feedback goes to every target in `state.osc.targets` (`{ cmd: 'setOscTargets'; t
 | `iso:<folder>` | ISO recording: every input that has a source (picture and its own pre-fader sound) and the programme, each as `iso-<stamp>-<nn>-<name>.mp4` / `iso-<stamp>-PGM.mp4` in the folder, H.264/AAC, started and stopped together. One at a time. |
 | `audio:<AudioDevice.id>` | Programme audio to an audio interface, headphones or a virtual device (BlackHole, Dante Virtual Soundcard) — e.g. into the intercom's Program channel or for monitoring |
 
+### Routing: aux buses, clean feed, mix-minus
+
+An output spec may end in `#src=<pgm|clean|aux1|aux2>` (picture) and `#audio=<pgm|minus:<input>>` (sound), e.g. `srt://0.0.0.0:9100?mode=listener#src=aux1` or `ndi:Guest return#audio=minus:3`. `clean` is the programme without overlays and graphics. Aux buses (`state.aux`, `{ index, source, muted, resume }`):
+
+```ts
+type AuxSource = { kind: 'program' } | { kind: 'clean' } | { kind: 'input'; slot: number } | { kind: 'still'; name: string } | { kind: 'black' }
+| { cmd: 'setAux'; index: 1|2; source?: AuxSource; muted?: boolean }   // muted: outputs on it send silence
+| { cmd: 'auxBlank'; index: 1|2; on: boolean; still?: string }        // stream blanker: pause still (or black) + silence; off = back
+```
+
+GET `/api/aux/<i>/pause` · `/resume`, OSC `/lzvm/aux/<i>/pause [s:still]` · `/resume`. Mix-minus: every input after its fader except the one named, plus every mic (not through the master fader); one mix-minus output at a time.
+
 Every output gets its own branch of the programme audio (an inter-audio channel hands each sample to one reader only; outputs sharing one would each lose part of the sound).
 
 ## Media player

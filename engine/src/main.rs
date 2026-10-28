@@ -2,6 +2,7 @@
 //! API and the web UI.
 
 mod easing;
+mod buses;
 mod devices;
 mod dsp;
 mod format;

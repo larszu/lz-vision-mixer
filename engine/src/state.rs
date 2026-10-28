@@ -205,6 +205,7 @@ pub struct State {
     /// Screen outputs by name: /display/<name> shows them full screen.
     pub displays: Vec<String>,
     pub triggers: Vec<crate::triggers::Trigger>,
+    pub aux: Vec<crate::buses::AuxBus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -499,6 +500,9 @@ pub enum Command {
     },
     SetTally { targets: Vec<String> },
     SetTriggers { triggers: Vec<crate::triggers::Trigger> },
+    SetAux { index: usize, source: Option<crate::buses::AuxSource>, muted: Option<bool> },
+    /// Stream blanker: the aux bus shows a pause still (or black) and goes silent; off brings it back.
+    AuxBlank { index: usize, on: bool, still: Option<String> },
     #[serde(rename_all = "camelCase")]
     Transport { slot: usize, action: crate::player::Action, position_ms: Option<u64>, index: Option<usize> },
     /// Player settings; `items` replaces the playlist and cues its first clip.

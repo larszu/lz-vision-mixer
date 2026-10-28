@@ -103,6 +103,10 @@ const state = {
   tallyTargets: [],
   displays: [],
   triggers: [{ event: 'program', input: 5, macro: 1, enabled: true }],
+  aux: [
+    { index: 1, source: { kind: 'program' }, muted: false, resume: null },
+    { index: 2, source: { kind: 'clean' }, muted: false, resume: null },
+  ],
 }
 state.slots[6].status = state.capabilities.decklink ? 'running' : 'error'
 if (state.capabilities.decklink) state.slots[6].error = null
@@ -836,6 +840,26 @@ function apply(c) {
     case 'setFailsafe':
       state.failsafe = c.slot
       break
+    case 'setAux': {
+      const a = state.aux.find((x) => x.index === c.index)
+      need(a, `no aux ${c.index}`)
+      if (c.source) a.source = c.source
+      if (typeof c.muted === 'boolean') a.muted = c.muted
+      break
+    }
+    case 'auxBlank': {
+      const a = state.aux.find((x) => x.index === c.index)
+      need(a, `no aux ${c.index}`)
+      if (c.on) {
+        a.resume ??= [a.source, a.muted]
+        a.source = c.still ? { kind: 'still', name: c.still } : { kind: 'black' }
+        a.muted = true
+      } else if (a.resume) {
+        ;[a.source, a.muted] = a.resume
+        a.resume = null
+      }
+      break
+    }
     case 'setTriggers':
       state.triggers = c.triggers
       break

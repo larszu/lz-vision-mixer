@@ -345,6 +345,18 @@ export interface State {
   tallyTargets: string[]
   displays: string[]
   triggers: Trigger[]
+  aux: AuxBus[]
+}
+
+export type AuxSource = { kind: 'program' } | { kind: 'clean' } | { kind: 'input'; slot: number } | { kind: 'still'; name: string } | { kind: 'black' }
+
+/** A picture of its own that outputs can send instead of the programme (#src=aux1). */
+export interface AuxBus {
+  index: number
+  source: AuxSource
+  muted: boolean
+  /** Blanked: what it goes back to. */
+  resume: [AuxSource, boolean] | null
 }
 
 export interface Levels {
@@ -411,6 +423,8 @@ export type Command =
   | { cmd: 'setFailsafe'; slot: number | null }
   | { cmd: 'setTally'; targets: string[] }
   | { cmd: 'setTriggers'; triggers: Trigger[] }
+  | { cmd: 'setAux'; index: number; source?: AuxSource; muted?: boolean }
+  | { cmd: 'auxBlank'; index: number; on: boolean; still?: string }
   | { cmd: 'transport'; slot: number; action: TransportAction; positionMs?: number; index?: number }
   | {
       cmd: 'setPlayer'

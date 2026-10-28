@@ -125,6 +125,8 @@ pub fn parse(addr: &str, args: &[OscType]) -> Option<Action> {
             };
             cmd(Command::Transport { slot: n.parse().ok()?, action, position_ms: None, index: None })
         }
+        ["aux", i, "pause"] => cmd(Command::AuxBlank { index: i.parse().ok()?, on: true, still: args.first().and_then(text) }),
+        ["aux", i, "resume"] => cmd(Command::AuxBlank { index: i.parse().ok()?, on: false, still: None }),
         ["show", "load"] => cmd(Command::LoadShow { name: args.first().and_then(text)? }),
         ["caption"] => Some(Action::Caption {
             text: args.first().and_then(text)?,
@@ -317,6 +319,7 @@ mod tests {
         );
         assert!(matches!(parse("/lzvm/timer/toggle", &[]), Some(Action::Cmd(Command::Timer { .. }))));
         assert_eq!(parse("/lzvm/timer/explode", &[]), None);
+        assert_eq!(parse("/lzvm/aux/1/resume", &[]), Some(Action::Cmd(Command::AuxBlank { index: 1, on: false, still: None })));
         assert_eq!(
             parse("/lzvm/player/4/toggle", &[]),
             Some(Action::Cmd(Command::Transport { slot: 4, action: crate::player::Action::Toggle, position_ms: None, index: None }))
