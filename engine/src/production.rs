@@ -117,6 +117,7 @@ pub fn recordable(c: &Command) -> bool {
             | Command::RemoveMic { .. }
             | Command::SetOscTargets { .. }
             | Command::SetTally { .. }
+            | Command::SetTriggers { .. }
     )
 }
 

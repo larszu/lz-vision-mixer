@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { send } from '../client'
 import { firstFree, parseCountdown } from '../helpers'
 import { t } from '../i18n'
-import type { Macro, MacroStep, State } from '../types'
+import type { Macro, MacroStep, State, Trigger, TriggerEvent } from '../types'
 import { ConfirmDialog, Icon, Panel, Switch } from './ui'
 
 /** Snapshots: numbered memories of the mixer state, like a hardware panel. */
@@ -149,6 +149,99 @@ function Macros({ state }: { state: State }) {
   )
 }
 
+const EVENTS: { value: TriggerEvent; label: string; needs: 'input' | 'overlay' | null }[] = [
+  { value: 'program', label: 'Input goes on air', needs: 'input' },
+  { value: 'programOff', label: 'Input leaves the programme', needs: 'input' },
+  { value: 'preview', label: 'Input goes to preview', needs: 'input' },
+  { value: 'clipEnd', label: 'Clip ends', needs: 'input' },
+  { value: 'overlayOn', label: 'Overlay comes in', needs: 'overlay' },
+  { value: 'overlayOff', label: 'Overlay goes out', needs: 'overlay' },
+  { value: 'fadeToBlack', label: 'Fade to black', needs: null },
+  { value: 'fadeUp', label: 'Fade up from black', needs: null },
+  { value: 'timerZero', label: 'Countdown reaches zero', needs: null },
+]
+
+/** Triggers: when this happens, run that macro. */
+function Triggers({ state }: { state: State }) {
+  const list = state.triggers
+  const save = (triggers: Trigger[]) => send({ cmd: 'setTriggers', triggers })
+  const edit = (i: number, patch: Partial<Trigger>) => save(list.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+  const firstMacro = state.macros[0]?.number
+  return (
+    <section className="show-block">
+      <div className="show-head">
+        <h3 className="section-title">{t('Triggers')}</h3>
+        <button
+          type="button"
+          className="btn btn-sm push-end"
+          disabled={firstMacro == null}
+          title={firstMacro == null ? t('Record a macro first') : undefined}
+          onClick={() => firstMacro != null && save([...list, { event: 'program', input: null, macro: firstMacro, enabled: true }])}
+        >
+          <Icon name="plus" size={14} />
+          {t('Add trigger')}
+        </button>
+      </div>
+      <p className="hint">{t('When this happens, that macro runs.')}</p>
+      {list.length === 0 && <p className="empty">{t('No triggers yet.')}</p>}
+      <ul className="trigger-list">
+        {list.map((tr, i) => {
+          const ev = EVENTS.find((e) => e.value === tr.event)
+          return (
+            <li key={i}>
+              <Switch on={tr.enabled} onChange={(enabled) => edit(i, { enabled })} label={<span className="sr-only">{t('On')}</span>} />
+              <label className="field field-sm">
+                <span className="sr-only">{t('When')}</span>
+                <select value={tr.event} onChange={(e) => edit(i, { event: e.target.value as TriggerEvent, input: null })}>
+                  {EVENTS.map((e) => (
+                    <option key={e.value} value={e.value}>
+                      {t(e.label)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {ev?.needs && (
+                <label className="field field-sm">
+                  <span className="sr-only">{ev.needs === 'overlay' ? t('Overlay') : t('Input')}</span>
+                  <select value={tr.input ?? ''} onChange={(e) => edit(i, { input: e.target.value === '' ? null : Number(e.target.value) })}>
+                    <option value="">{t('any')}</option>
+                    {ev.needs === 'overlay'
+                      ? state.overlays.map((o) => (
+                          <option key={o.index} value={o.index}>
+                            {t('Overlay')} {o.index}
+                          </option>
+                        ))
+                      : state.slots.map((s) => (
+                          <option key={s.slot} value={s.slot}>
+                            {s.slot} {s.name}
+                          </option>
+                        ))}
+                  </select>
+                </label>
+              )}
+              <span className="meta">→</span>
+              <label className="field field-sm">
+                <span className="sr-only">{t('Macro')}</span>
+                <select value={tr.macro} onChange={(e) => edit(i, { macro: Number(e.target.value) })}>
+                  {state.macros.map((m) => (
+                    <option key={m.number} value={m.number}>
+                      {m.number} {m.name}
+                    </option>
+                  ))}
+                  {!state.macros.some((m) => m.number === tr.macro) && <option value={tr.macro}>{tr.macro} ({t('missing')})</option>}
+                </select>
+              </label>
+              <button type="button" className="btn btn-icon btn-ghost btn-sm" aria-label={t('Remove')} onClick={() => save(list.filter((_, j) => j !== i))}>
+                <Icon name="x" size={14} />
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </section>
+  )
+}
+
 function TimerBlock({ state }: { state: State }) {
   const tm = state.timer
   const [cd, setCd] = useState(tm.countdownMs != null ? String(Math.round(tm.countdownMs / 60000)) : '')
@@ -262,6 +355,7 @@ export function ShowPanel({ state }: { state: State }) {
     <Panel title={t('Show')} className="show-panel">
       <Snapshots state={state} />
       <Macros state={state} />
+      <Triggers state={state} />
       <TimerBlock state={state} />
       <Failsafe state={state} />
       <Shows state={state} />

@@ -187,6 +187,7 @@ pub struct State {
     pub tally_targets: Vec<String>,
     /// Screen outputs by name: /display/<name> shows them full screen.
     pub displays: Vec<String>,
+    pub triggers: Vec<crate::triggers::Trigger>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -473,6 +474,7 @@ pub enum Command {
         slot: Option<Option<usize>>,
     },
     SetTally { targets: Vec<String> },
+    SetTriggers { triggers: Vec<crate::triggers::Trigger> },
     #[serde(rename_all = "camelCase")]
     Transport { slot: usize, action: crate::player::Action, position_ms: Option<u64>, index: Option<usize> },
     /// Player settings; `items` replaces the playlist and cues its first clip.

@@ -104,6 +104,16 @@ export interface TimerState {
 
 export type Take = 'cut' | 'auto' | 'none'
 
+export type TriggerEvent = 'program' | 'programOff' | 'preview' | 'clipEnd' | 'overlayOn' | 'overlayOff' | 'fadeToBlack' | 'fadeUp' | 'timerZero'
+
+/** Runs a macro when something happens; `input` = input or overlay number, null = any. */
+export interface Trigger {
+  event: TriggerEvent
+  input: number | null
+  macro: number
+  enabled: boolean
+}
+
 export interface Output {
   id: string
   spec: string
@@ -323,6 +333,7 @@ export interface State {
   failsafe: number | null
   tallyTargets: string[]
   displays: string[]
+  triggers: Trigger[]
 }
 
 export interface Levels {
@@ -388,6 +399,7 @@ export type Command =
   | { cmd: 'timer'; action?: 'start' | 'stop' | 'reset' | 'toggle'; countdownMs?: number | null }
   | { cmd: 'setFailsafe'; slot: number | null }
   | { cmd: 'setTally'; targets: string[] }
+  | { cmd: 'setTriggers'; triggers: Trigger[] }
   | { cmd: 'transport'; slot: number; action: TransportAction; positionMs?: number; index?: number }
   | {
       cmd: 'setPlayer'

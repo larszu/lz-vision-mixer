@@ -839,6 +839,11 @@
   .still-name { font-size: var(--fs-meta); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .still-actions { display: flex; gap: var(--space-1); align-items: center; select { width: 100%; } .field { flex: 1; min-width: 0; } }
 
+  .trigger-list { list-style: none; padding: 0; margin: 0;
+    li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; border-bottom: 1px solid var(--line); }
+    li:last-child { border-bottom: 0; }
+    select { max-width: 14em; }
+  }
   .player-bar { display: grid; gap: var(--space-1); min-width: 0; }
   .input-card > * { min-width: 0; }
   .player-progress {

@@ -145,6 +145,7 @@ struct Core {
     timer: Timer,
     failsafe: Option<usize>,
     tally_targets: Vec<String>,
+    triggers: Vec<crate::triggers::Trigger>,
     stills: Vec<prod::MediaFile>,
     clips: Vec<prod::MediaFile>,
     shows: Vec<String>,
@@ -251,6 +252,8 @@ struct Saved {
     failsafe: Option<usize>,
     #[serde(default)]
     tally_targets: Vec<String>,
+    #[serde(default)]
+    triggers: Vec<crate::triggers::Trigger>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -518,6 +521,7 @@ impl Mixer {
             timer: Timer::default(),
             failsafe: None,
             tally_targets: Vec::new(),
+            triggers: Vec::new(),
             stills: Vec::new(),
             clips: Vec::new(),
             shows: Vec::new(),
@@ -925,6 +929,7 @@ impl Mixer {
             failsafe: c.failsafe,
             tally_targets: c.tally_targets.clone(),
             displays: self.displays.lock().unwrap().keys().cloned().collect(),
+            triggers: c.triggers.clone(),
         }
     }
 
@@ -1428,6 +1433,12 @@ impl Mixer {
                 if restart {
                     self.start_item(slot, 0, false)?;
                 }
+            }
+            Command::SetTriggers { triggers } => {
+                if triggers.iter().any(|t| t.macro_number == 0) {
+                    bail!("macro numbers start at 1");
+                }
+                self.core.lock().unwrap().triggers = triggers;
             }
             Command::SetTally { targets } => {
                 let mut clean = Vec::new();
@@ -2344,6 +2355,7 @@ impl Mixer {
                 macros: c.macros.values().cloned().collect(),
                 failsafe: c.failsafe,
                 tally_targets: c.tally_targets.clone(),
+                triggers: c.triggers.clone(),
             }
         }
     }
@@ -2437,6 +2449,7 @@ impl Mixer {
             c.snapshots = saved.snapshots.into_iter().map(|s| (s.number, s)).collect();
             c.macros = saved.macros.into_iter().filter(|m| m.check().is_ok()).map(|m| (m.number, m)).collect();
             c.tally_targets = saved.tally_targets.into_iter().filter(|t| crate::tsl::parse_target(t).is_ok()).collect();
+            c.triggers = saved.triggers;
             if saved.costs.is_some() {
                 self.model.lock().unwrap().prior = saved.costs;
             }
@@ -3476,10 +3489,44 @@ impl Mixer {
         std::thread::spawn(move || {
             let mut last_program: Option<usize> = None;
             let mut tick = 0u64;
+            let mut last_look: Option<crate::triggers::Look> = None;
+            let mut fired: BTreeMap<usize, Instant> = BTreeMap::new();
             loop {
                 std::thread::sleep(Duration::from_millis(50));
                 tick += 1;
                 let Some(m) = me.upgrade() else { return };
+                // Triggers: what changed since the last look.
+                let (look, triggers) = {
+                    let c = m.core.lock().unwrap();
+                    let t = c.timer.state();
+                    (
+                        crate::triggers::Look {
+                            program: c.program,
+                            preview: c.preview,
+                            ended: c.slots.iter().filter(|s| s.info.player.as_ref().is_some_and(|p| p.ended)).map(|s| s.info.slot).collect(),
+                            overlays: c.overlays.iter().filter(|o| o.o.on_air).map(|o| o.o.index).collect(),
+                            ftb: c.ftb,
+                            timer_over: t.countdown_ms.is_some_and(|cd| t.elapsed_ms >= cd),
+                        },
+                        c.triggers.clone(),
+                    )
+                };
+                if let Some(prev) = &last_look {
+                    for e in crate::triggers::events(prev, &look) {
+                        for n in crate::triggers::macros_for(&triggers, &e) {
+                            // A trigger that sets off itself through its macro would spin: twice a second at most.
+                            if fired.get(&n).is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                                continue;
+                            }
+                            fired.insert(n, Instant::now());
+                            match m.run_macro(n) {
+                                Ok(()) => tracing::info!("trigger {:?} {:?}: macro {n}", e.kind, e.input),
+                                Err(err) => tracing::warn!("trigger {:?}: macro {n}: {err:#}", e.kind),
+                            }
+                        }
+                    }
+                }
+                last_look = Some(look);
                 let program = m.core.lock().unwrap().program;
                 if program != last_program {
                     let auto = |slot: Option<usize>| {

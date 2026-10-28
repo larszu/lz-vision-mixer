@@ -102,6 +102,7 @@ const state = {
   failsafe: null,
   tallyTargets: [],
   displays: [],
+  triggers: [{ event: 'program', input: 5, macro: 1, enabled: true }],
 }
 state.slots[6].status = state.capabilities.decklink ? 'running' : 'error'
 if (state.capabilities.decklink) state.slots[6].error = null
@@ -832,6 +833,9 @@ function apply(c) {
       break
     case 'setFailsafe':
       state.failsafe = c.slot
+      break
+    case 'setTriggers':
+      state.triggers = c.triggers
       break
     case 'setTally':
       state.tallyTargets = c.targets

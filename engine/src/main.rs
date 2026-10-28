@@ -17,6 +17,7 @@ mod runner;
 mod server;
 mod specs;
 mod strip_element;
+mod triggers;
 mod tsl;
 mod state;
 mod vfa;
