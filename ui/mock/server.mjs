@@ -52,8 +52,8 @@ const state = {
   tbarInverted: false,
   ftb: false,
   overlays: [
-    { index: 1, slot: 6, onAir: false, rect: { x: 0.66, y: 0.05, w: 0.3, h: 0.3 }, transition: 'fade', durationMs: 500 },
-    { index: 2, slot: null, onAir: false, rect: { x: 0, y: 0, w: 1, h: 1 }, transition: 'cut', durationMs: 500 },
+    { index: 1, slot: 6, onAir: false, rect: { x: 0.66, y: 0.05, w: 0.3, h: 0.3 }, transition: 'fade', durationMs: 500, keyer: { mode: 'none', color: [0, 177, 64], tolerance: 0.18, softness: 0.12, spill: 0.6, clip: 0.08, gain: 0.12, invert: false } },
+    { index: 2, slot: null, onAir: false, rect: { x: 0, y: 0, w: 1, h: 1 }, transition: 'cut', durationMs: 500, keyer: { mode: 'none', color: [0, 177, 64], tolerance: 0.18, softness: 0.12, spill: 0.6, clip: 0.08, gain: 0.12, invert: false } },
   ],
   outputs: [{ id: 'out-1', spec: 'ndi:LZ Vision Mixer', status: 'running', error: null }],
   master: { volume: 1, muted: false },
@@ -87,6 +87,21 @@ const state = {
   },
   graphics: { rendererConnected: process.env.MOCK_NO_RENDERER !== '1', library: [], layers: [] },
   osc: { listen: process.env.MOCK_OSC_OFF === '1' ? null : '127.0.0.1:4210', targets: ['127.0.0.1:12321'] },
+  snapshots: [
+    { number: 1, name: 'Wide' },
+    { number: 2, name: 'Interview' },
+  ],
+  macros: [{ number: 1, name: 'Opener', steps: [{ delayMs: 0, command: { cmd: 'preview', slot: 5 } }, { delayMs: 300, command: { cmd: 'auto' } }] }],
+  recording: null,
+  runningMacro: null,
+  shows: ['Sunday service'],
+  stills: [{ name: 'Logo.png', path: '/stills/Logo.png', size: 20480, modified: 0 }],
+  clips: [{ name: 'intro.mp4', path: '/clips/intro.mp4', size: 31457280, modified: 0 }],
+  media: { stills: '/mock/stills', clips: '/mock/clips', shows: '/mock/shows' },
+  timer: { running: false, elapsedMs: 0, countdownMs: null, text: '00:00:00' },
+  failsafe: null,
+  tallyTargets: [],
+  displays: [],
 }
 state.slots[6].status = state.capabilities.decklink ? 'running' : 'error'
 if (state.capabilities.decklink) state.slots[6].error = null
@@ -555,6 +570,7 @@ function apply(c) {
       if (c.rect) o.rect = c.rect
       if (c.transition) o.transition = c.transition
       if (typeof c.durationMs === 'number') o.durationMs = c.durationMs
+      if (c.keyer) o.keyer = { ...o.keyer, ...c.keyer }
       break
     }
     case 'overlayOn': {
@@ -758,6 +774,68 @@ function apply(c) {
       state.osc.targets = c.targets.map((t) => t.trim())
       break
     }
+    // Production: enough to click through the panels.
+    case 'saveSnapshot':
+      state.snapshots = [...state.snapshots.filter((x) => x.number !== c.number), { number: c.number, name: c.name || `Snapshot ${c.number}` }].sort((a, b) => a.number - b.number)
+      break
+    case 'recallSnapshot':
+      need(state.snapshots.some((x) => x.number === c.number), `no snapshot ${c.number}`)
+      break
+    case 'deleteSnapshot':
+      state.snapshots = state.snapshots.filter((x) => x.number !== c.number)
+      break
+    case 'recordMacro':
+      state.recording = { number: c.number, step: 0 }
+      break
+    case 'stopRecording':
+      need(state.recording, 'nothing is being recorded')
+      state.macros = [...state.macros.filter((m) => m.number !== state.recording.number), { number: state.recording.number, name: `Macro ${state.recording.number}`, steps: [] }]
+      state.recording = null
+      break
+    case 'setMacro':
+      state.macros = [...state.macros.filter((m) => m.number !== c.number), { number: c.number, name: c.name, steps: c.steps }].sort((a, b) => a.number - b.number)
+      break
+    case 'runMacro':
+      state.runningMacro = { number: c.number, step: 1 }
+      setTimeout(() => {
+        state.runningMacro = null
+        pushState()
+      }, 1500)
+      break
+    case 'stopMacro':
+      state.runningMacro = null
+      break
+    case 'deleteMacro':
+      state.macros = state.macros.filter((m) => m.number !== c.number)
+      break
+    case 'saveShow':
+      if (!state.shows.includes(c.name)) state.shows.push(c.name)
+      break
+    case 'loadShow':
+      break
+    case 'deleteShow':
+      state.shows = state.shows.filter((x) => x !== c.name)
+      break
+    case 'captureStill':
+      state.stills.push({ name: `${c.name || 'Still'} ${Date.now()}.png`, path: '', size: 1, modified: Date.now() / 1000 })
+      break
+    case 'deleteStill':
+      state.stills = state.stills.filter((x) => x.name !== c.name)
+      break
+    case 'pickKeyColor':
+      getOverlay(c.index).keyer = { ...getOverlay(c.index).keyer, mode: 'chroma', color: [0, 177, 64] }
+      break
+    case 'timer':
+      if (c.action === 'start' || (c.action === 'toggle' && !state.timer.running)) state.timer.running = true
+      else if (c.action === 'stop' || c.action === 'toggle') state.timer.running = false
+      if ('countdownMs' in c) state.timer.countdownMs = c.countdownMs
+      break
+    case 'setFailsafe':
+      state.failsafe = c.slot
+      break
+    case 'setTally':
+      state.tallyTargets = c.targets
+      break
     default:
       throw new CmdError(`Unknown cmd: ${c.cmd}`)
   }

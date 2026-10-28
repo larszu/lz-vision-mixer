@@ -24,6 +24,7 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
 - **Load and forecast**: engine and machine CPU, memory, the programme's actual frame rate and a warning when it falls behind — plus a forecast of how many more inputs and mics fit. The forecast learns what an input and a mic cost **on this machine** from its own measurements (and keeps that knowledge for the next start) instead of guessing.
 - **Preview / programme** like a hardware mixer: Cut, Auto, T-bar and fade to black. The T-bar works like the lever of a hardware panel: it rests at one end, the transition runs to the other, and the next one runs back. Transitions: cut, mix, dip through black, push left/right, slide left/right, zoom — each with one of eleven easing curves (linear, sine, quad, cubic, quart, quint, expo, circ, back, elastic, bounce; in, out or in-out). The T-bar drives the transition by hand, without a curve. After a transition, programme and preview swap.
 - **Two overlays** above the programme (downstream key or picture-in-picture), any input at any position and size, in and out with cut, fade, fly from four sides or zoom.
+- **Keying** on each overlay: chroma key (key colour picked by a click into the source's picture, tolerance, soft edge, spill suppression) or luma key (clip, gain, invert).
 - **Audio**: one fader, mute and audio-follow-video per input plus master, with peak meters. With audio-follow-video the input is heard while it is on programme, and crossfades along with a transition.
 - **Microphones**: any number of channels from audio interfaces (CoreAudio, WASAPI, PulseAudio/PipeWire), and so also Dante through Dante Virtual Soundcard or a Dante card — one channel of one device each, with fader, mute and a switch whether the mic goes into the programme audio.
 - **Channel strip per microphone**: RNNoise speech denoising, high-pass, gate with hold, compressor with soft knee, makeup gain — written for speech, tested on its own.
@@ -34,7 +35,13 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
   - cross-talk and longer silence go to the wide shot; with a maximum shot time set, a long monologue gets a short wide shot in between;
   - cut or the selected transition with its curve; a manual cut restarts the minimum shot time, video follows audio keeps running. It never starts by itself after a restart.
 - **Graphics in EBU OGraf**: two graphics layers above everything except fade to black, with per-pixel transparency. Lower thirds, bugs and titles are OGraf graphics (any OGraf v1 graphic works, including lz-presenter's lyrics), played by the graphics renderer — a small companion app (`renderer/`) that renders them and sends the frames to the engine. Load, play, next step, update on air, custom actions, out. Bundled: lower third, corner bug, title card and live captions in the Lars Zumpe Medienproduktion design.
-- **Multiview** 1280×720: preview and programme on top, all inputs below — more inputs, more columns. Shown in the UI, and available as an SDI output.
+- **Multiview** 1280×720: preview and programme on top, all inputs below — more inputs, more columns — with a name and a tally frame (red programme, green preview) on every tile; the output also carries a clock and the timer (count up or count down). Shown in the UI, and available as an SDI or screen output.
+- **Snapshots**: the whole look by number — programme source, overlays with their key, graphics, audio — back with a cut or with its transition.
+- **Macros**: record what you do (with the pauses), edit the steps, play it back with one click, from Companion or over OSC.
+- **Shows**: inputs, mics, snapshots, macros and settings saved under a name and loaded again.
+- **Stills and clips**: one frame of any input, the preview or the programme into the stills store; stills and clips from their folders on any input. Files dropped into the folders show up by themselves.
+- **Fail-safe input**: if the programme source fails, ends, or freezes for two seconds, this input goes on air by itself.
+- **Tally in TSL UMD** 3.1 and 5.0 to multiviewers, monitor walls and tally controllers (TSL TallyMan among them), with input names as labels.
 - **Outputs**, any number at the same time, added and removed while running:
   - `decklink:<n>` — programme to SDI with embedded audio, in the programme format
   - `decklink-mv:<n>` — multiview to SDI
@@ -42,12 +49,14 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
   - `srt://host:port?mode=listener` — H.264/AAC in MPEG-TS
   - `rtmp://server/app/key`
   - `record:<file>.mp4` (H.264/AAC; the index is rewritten every five seconds, so a crash still leaves a playable file) or `record:<file>.mov` (ProRes 422 HQ, 24-bit PCM)
+  - `key:<signal>:<target>` — overlays and graphics as a signal another mixer keys on: fill, key (matte), luma key over black or chroma key over a colour (both work over one cable, e.g. one HDMI), to DeckLink, NDI or a screen; `decklink-key:<n>` puts fill and key on two connectors of one card, `ndi-alpha:<name>` sends NDI with alpha
+  - `display:<name>` / `display-mv:<name>` — programme or multiview on any screen, also one behind a DisplayLink adapter (base M1/M2 Macs drive only one external display natively); the graphics app opens it full screen on a chosen display
   - Hardware encoders when present: VideoToolbox (macOS), NVENC, Quick Sync; otherwise x264.
 - **Live captions** from the intercom: its transcription sends every line as OSC (`/lzvm/caption`); the mixer loads the bundled captions graphic by itself and shows the text in the programme.
 - **Audio output** of the programme to an audio interface or virtual device (`audio:<device>`) — into the intercom's Program channel, or for monitoring.
-- **OSC** in and out: the same commands under `/lzvm/…`, tally and status as feedback to any number of targets — for TouchOSC, UnableSet (`oscOnEnter` per song), the intercom's keyword rules, lighting desks.
-- **Control**: web UI at `http://127.0.0.1:4195`, WebSocket and HTTP API ([docs/api.md](docs/api.md)), short GET URLs for Companion (`/api/cut`, `/api/auto`, `/api/preview/3`, `/api/overlay/1/toggle`, `/api/vfa/toggle`, `/api/gfx/1/play`, `/api/gfx/1/next`, `/api/gfx/1/stop` …).
-- Inputs, microphones, names, audio settings, transition, overlay and video-follows-audio settings are remembered between runs. Outputs and video follows audio are not started automatically.
+- **OSC** in and out: the same commands under `/lzvm/…`, tally and status as feedback to any number of targets, and a keep-alive every five seconds — for TouchOSC, UnableSet (`oscOnEnter` per song), the intercom's keyword rules, lighting desks.
+- **Control**: web UI at `http://127.0.0.1:4195`, WebSocket and HTTP API ([docs/api.md](docs/api.md)), short GET URLs for Companion (`/api/cut`, `/api/auto`, `/api/preview/3`, `/api/overlay/1/toggle`, `/api/vfa/toggle`, `/api/gfx/1/play`, `/api/gfx/1/next`, `/api/gfx/1/stop`, `/api/snapshot/2/recall`, `/api/macro/1/run`, `/api/still/program`, `/api/timer/toggle` …).
+- Inputs, microphones, names, audio settings, transition, overlay and video-follows-audio settings, snapshots, macros, fail-safe and tally targets are remembered between runs. Outputs and video follows audio are not started automatically.
 
 ## Formats
 
@@ -72,7 +81,7 @@ The UI shows which of DeckLink, NDI, SRT and the encoders this computer can use.
 
 ## Status
 
-Tested on macOS (Apple M1 Pro) with test patterns, SRT out→in, NDI detection, recording to MP4 and ProRes, transitions, overlays, fade to black, a microphone of the built-in interface, video follows audio (speaker, silence → wide) and the bundled OGraf lower third through the renderer. **Not yet tested: DeckLink hardware (no card at hand), NDI with an installed runtime, multi-channel audio interfaces and Dante Virtual Soundcard, a real podcast with several speakers, Windows and Linux builds on real machines, long runs.** Audio and picture in the programme are within 2–5 ms of each other (measured on a ProRes/PCM recording) and within 36–53 ms in MP4 recordings, most of which is the AAC encoder start. The audio path suits the programme mix for streaming and recording, not PA or in-ear monitoring in the room. On the M1 Pro, three 1080p50 test inputs with multiview take about two CPU cores.
+Tested on macOS (Apple M1 Pro) with test patterns, SRT out→in, NDI detection, recording to MP4 and ProRes, transitions, overlays, fade to black, a microphone of the built-in interface, video follows audio (speaker, silence → wide) and the bundled OGraf lower third through the renderer. Keying and the key outputs (fill, key, luma over black, chroma over a colour as screen outputs), still capture, snapshots, macros, shows, timer, fail-safe on a failed and on a frozen source, TSL 5.0 tally and the OSC keep-alive were checked on a running engine with test patterns. **Not yet tested: fill + key on a DeckLink card and NDI with alpha, the screen output on a real DisplayLink adapter, TSL on a real multiviewer or TallyMan, DeckLink hardware (no card at hand), NDI with an installed runtime, multi-channel audio interfaces and Dante Virtual Soundcard, a real podcast with several speakers, Windows and Linux builds on real machines, long runs.** Audio and picture in the programme are within 2–5 ms of each other (measured on a ProRes/PCM recording) and within 36–53 ms in MP4 recordings, most of which is the AAC encoder start. The audio path suits the programme mix for streaming and recording, not PA or in-ear monitoring in the room. On the M1 Pro, three 1080p50 test inputs with multiview take about two CPU cores.
 
 ## SMPTE ST 2110
 
