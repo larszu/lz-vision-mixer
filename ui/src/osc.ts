@@ -40,6 +40,12 @@ export const OSC_RECEIVE: OscEntry[] = [
   { address: '/lzvm/gfx/<l>/play · /next · /stop · /clear', hint: 'Graphics layer' },
   { address: '/lzvm/gfx/<l>/load s:id [s:json]', hint: 'Load a graphic, optionally with data' },
   { address: '/lzvm/gfx/<l>/update s:json', hint: 'Update the graphic on the layer' },
+  { address: '/lzvm/snapshot/<n>/recall · /auto · /save', hint: 'Snapshot: recall with cut or transition, store' },
+  { address: '/lzvm/macro/<n>/run · /lzvm/macro/stop', hint: 'Run or stop a macro' },
+  { address: '/lzvm/macro/<n>/record · /lzvm/macro/record/stop', hint: 'Record a macro' },
+  { address: '/lzvm/still/capture [i:input | s:program]', hint: 'Still into the store' },
+  { address: '/lzvm/timer/start · /stop · /reset · /toggle', hint: 'Multiview timer' },
+  { address: '/lzvm/show/load s:name', hint: 'Load a show' },
   { address: '/lzvm/caption s:text [i:layer]', hint: 'Text for the captions graphic' },
   { address: '/lzvm/cmd s:json', hint: 'Any API command' },
 ]
@@ -52,4 +58,16 @@ export const OSC_FEEDBACK: OscEntry[] = [
   { address: '/lzvm/vfa i · /lzvm/vfa/speaking s', hint: 'Video follows audio and who speaks' },
   { address: '/lzvm/overlay/<i> i', hint: 'Overlay on air' },
   { address: '/lzvm/gfx/<l>/status s · /onair i', hint: 'Graphics layer state' },
+  { address: '/lzvm/macro i · /lzvm/recording i', hint: 'Macro running / being recorded (0 = none)' },
+  { address: '/lzvm/timer s', hint: 'Timer text' },
+  { address: '/lzvm/alive i', hint: 'Every 5 s: the engine is there' },
 ]
+
+/** Checks a TSL tally target: tsl5://host:port[/screen] or tsl31://host:port[+offset]. */
+export function tslTargetProblem(raw: string, others: string[] = []): 'format' | 'duplicate' | null {
+  const s = raw.trim()
+  const ok = /^tsl5:\/\/[^\s:/+]+:\d{1,5}(\+\d+)?(\/\d+)?$/.test(s) || /^tsl31:\/\/[^\s:/+]+:\d{1,5}(\+\d+)?$/.test(s)
+  if (!ok) return 'format'
+  if (others.some((o) => o.trim().toLowerCase() === s.toLowerCase())) return 'duplicate'
+  return null
+}

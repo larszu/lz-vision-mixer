@@ -6,8 +6,10 @@ import { Inputs } from './components/Inputs'
 import { MicsPanel } from './components/MicsPanel'
 import { Multiview } from './components/Multiview'
 import { OutputsPanel } from './components/OutputsPanel'
+import { MediaPanel } from './components/MediaPanel'
 import { OverlayPanel } from './components/OverlayPanel'
 import { SettingsPanel } from './components/SettingsPanel'
+import { ShowPanel } from './components/ShowPanel'
 import { ShortcutsDialog } from './components/ShortcutsDialog'
 import { PerfButton } from './components/PerfView'
 import { TransitionPanel } from './components/TransitionPanel'
@@ -18,8 +20,8 @@ import { getLang, setLang, t } from './i18n'
 import type { State } from './types'
 
 type Theme = 'system' | 'dark' | 'light'
-type Tab = 'graphics' | 'vfa' | 'mics' | 'audio' | 'overlays' | 'outputs' | 'settings'
-const TABS: Tab[] = ['graphics', 'vfa', 'mics', 'audio', 'overlays', 'outputs', 'settings']
+type Tab = 'show' | 'graphics' | 'media' | 'vfa' | 'mics' | 'audio' | 'overlays' | 'outputs' | 'settings'
+const TABS: Tab[] = ['show', 'graphics', 'media', 'vfa', 'mics', 'audio', 'overlays', 'outputs', 'settings']
 
 function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -156,6 +158,17 @@ function LiveStrip({ state, openTab }: { state: State; openTab: (t: Tab) => void
   return (
     <div className="live-strip" aria-label={t('Automation and graphics')}>
       <VfaSwitch vfa={state.vfa} compact />
+      {state.snapshots.slice(0, 8).map((sn) => (
+        <button key={`s${sn.number}`} type="button" className="gfx-chip" onClick={() => send({ cmd: 'recallSnapshot', number: sn.number })} title={`${t('Snapshot')} ${sn.number}: ${sn.name}`}>
+          <span className="gfx-chip-num">S{sn.number}</span>
+          <span className="chip-note">{sn.name}</span>
+        </button>
+      ))}
+      {state.timer.running && (
+        <button type="button" className="gfx-chip" onClick={() => openTab('show')} title={t('Timer')}>
+          <span className="tabular">{state.timer.text}</span>
+        </button>
+      )}
       {state.graphics.layers.map((l) => {
         const st = layerStatus(l)
         const name = lib.find((g) => g.id === l.graphicId)?.name
@@ -193,6 +206,8 @@ export function App() {
   }
 
   const tabLabels: Record<Tab, string> = {
+    show: t('Show'),
+    media: t('Media'),
     graphics: t('Graphics'),
     vfa: t('VFA'),
     mics: t('Mics'),
@@ -203,6 +218,9 @@ export function App() {
   }
   const badge = (x: Tab) => {
     if (!state) return null
+    if (x === 'show' && state.recording) return <i className="tab-dot live" aria-label={t('Recording')} />
+    if (x === 'show' && state.runningMacro) return <i className="tab-dot on" aria-label={t('Macro running')} />
+    if (x === 'overlays' && state.overlays.some((o) => o.onAir)) return <i className="tab-dot live" aria-label={t('On air')} />
     if (x === 'graphics' && state.graphics.layers.some((l) => l.status === 'playing')) return <i className="tab-dot live" aria-label={t('On air')} />
     if (x === 'vfa' && state.vfa.enabled) return <i className="tab-dot on" aria-label={t('On')} />
     if (x === 'outputs' && state.outputs.some((o) => o.status === 'error')) return <i className="tab-dot error" aria-label={t('Error')} />
@@ -265,6 +283,8 @@ export function App() {
             <section className="secondary">
               <Tabs label={t('More controls')} value={tab} onChange={openTab} tabs={TABS.map((id) => ({ id, label: tabLabels[id], badge: badge(id), icon: id === 'settings' ? ('settings' as const) : undefined }))} />
               <div className="tabpanel" role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`}>
+                {tab === 'show' && <ShowPanel state={state} />}
+                {tab === 'media' && <MediaPanel state={state} />}
                 {tab === 'graphics' && <GraphicsPanel state={state} />}
                 {tab === 'vfa' && <VfaPanel state={state} />}
                 {tab === 'mics' && <MicsPanel state={state} />}

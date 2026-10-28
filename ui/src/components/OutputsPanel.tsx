@@ -3,6 +3,7 @@ import { pickPath, send } from '../client'
 import { OUTPUT_PRESETS, audioOutputSpec, needMet, specNeed } from '../helpers'
 import { needLabel, t } from '../i18n'
 import type { Output, State } from '../types'
+import { KeyOutputs } from './KeyOutputs'
 import { Icon, Panel, StatusSign } from './ui'
 
 function outputStatus(o: Output) {
@@ -103,6 +104,7 @@ export function OutputsPanel({ state }: { state: State }) {
           )
         })}
       </div>
+      <KeyOutputs state={state} />
       <div className="audio-outs">
         <div className="audio-outs-head">
           <h3 className="section-title">{t('Audio interface')}</h3>

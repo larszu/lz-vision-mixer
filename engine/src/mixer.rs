@@ -325,15 +325,15 @@ fn main_launch(f: &Format) -> String {
          pgmt. ! {leaky} ! {mv_rate} ! mv.sink_0 \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! gfx.sink_{GFX_FTB} \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! pgm.sink_1 \
-         compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 \
-           ! textoverlay text=PREVIEW halignment=position valignment=position xpos=0.01 ypos=0.45 font-desc=\"Sans Bold 11\" shaded-background=true \
-           ! textoverlay text=PROGRAMME halignment=position valignment=position xpos=0.51 ypos=0.45 font-desc=\"Sans Bold 11\" shaded-background=true \
-           ! clockoverlay halignment=center valignment=top time-format=\"%H:%M:%S\" font-desc=\"Sans Bold 13\" shaded-background=true \
-           ! textoverlay name=mvtimer text=\"\" halignment=center valignment=top ypad=38 font-desc=\"Sans Bold 13\" shaded-background=true \
-           ! queue ! tee name=mvt \
+         compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 ! queue ! tee name=mvt \
+         mvt. ! queue \
+           ! textoverlay text=PREVIEW halignment=position valignment=position xpos=0.01 ypos=0.46 font-desc=\"Sans Bold 7\" shaded-background=true \
+           ! textoverlay text=PROGRAMME halignment=position valignment=position xpos=0.51 ypos=0.46 font-desc=\"Sans Bold 7\" shaded-background=true \
+           ! clockoverlay halignment=center valignment=top time-format=\"%H:%M:%S\" font-desc=\"Sans Bold 9\" ypad=8 shaded-background=true \
+           ! textoverlay name=mvtimer text=\"\" halignment=center valignment=top ypad=48 font-desc=\"Sans Bold 9\" shaded-background=true \
+           ! queue ! intervideosink channel=mv sync=false \
          videotestsrc is-live=true pattern=solid-color foreground-color=0xffe0301e ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_RED} \
          videotestsrc is-live=true pattern=solid-color foreground-color=0xff2fb84a ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_GREEN} \
-         mvt. ! queue ! intervideosink channel=mv sync=false \
          mvt. ! queue leaky=downstream max-size-buffers=1 ! videorate ! video/x-raw,framerate=15/1 ! jpegenc quality=70 ! appsink name=mvjpeg max-buffers=1 drop=true sync=false \
          audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! queue ! interaudiosink channel=pgma sync=false \
          audiotestsrc is-live=true wave=silence ! {AUDIO_CAPS} ! amix.sink_0 "
@@ -365,7 +365,7 @@ fn slot_branch(f: &Format, n: usize) -> String {
          t{n}. ! {leaky} name=q_pgm_{n} \
          {} \
          {} \
-         t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 14\" shaded-background=true ! queue name=q_tile_{n} \
+         t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 20\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
          interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n}",
         ov(1),
@@ -670,7 +670,7 @@ impl Mixer {
     fn apply_labels(&self) {
         let names: Vec<(usize, String)> = {
             let c = self.core.lock().unwrap();
-            c.slots.iter().map(|s| (s.info.slot, s.info.name.clone())).collect()
+            c.slots.iter().map(|s| (s.info.slot, format!("{}  {}", s.info.slot, s.info.name))).collect()
         };
         let mut labels = self.labels.lock().unwrap();
         labels.retain(|n, _| names.iter().any(|(m, _)| m == n));
@@ -2012,6 +2012,20 @@ impl Mixer {
                 .build(),
         );
         self.displays.lock().unwrap().insert(name.to_string(), tx);
+        self.push_displays();
+    }
+
+    /// Screen outputs for the graphics app, which can open them full screen on a chosen display.
+    fn displays_message(&self) -> String {
+        let names: Vec<String> = self.displays.lock().unwrap().keys().cloned().collect();
+        serde_json::json!({"type": "displays", "names": names}).to_string()
+    }
+
+    fn push_displays(&self) {
+        let msg = self.displays_message();
+        if let Some((_, tx)) = &self.core.lock().unwrap().renderer {
+            let _ = tx.send(msg);
+        }
     }
 
     fn remove_output(&self, id: &str) -> Result<()> {
@@ -2025,6 +2039,7 @@ impl Mixer {
         }
         if let Some(d) = specs::display_name(&rt.out.spec) {
             self.displays.lock().unwrap().remove(&d);
+            self.push_displays();
         }
         self.keybus_down_if_unused();
         Ok(())
@@ -2640,6 +2655,7 @@ impl Mixer {
             "framePorts": self.frame_ports,
         });
         let _ = tx.send(hello.to_string());
+        let _ = tx.send(self.displays_message());
         let id = {
             let mut c = self.core.lock().unwrap();
             c.renderer_epoch += 1;
@@ -3020,6 +3036,11 @@ impl Mixer {
     }
 
     // ── media stores ────────────────────────────────────────────────────
+
+    /// A still from the store, for thumbnails in the UI.
+    pub fn still_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        Folders::inside(&self.folders.stills, name).ok().filter(|p| p.is_file())
+    }
 
     /// Reads the stills, clips and shows folders; true when something changed.
     fn rescan_media(&self) -> bool {

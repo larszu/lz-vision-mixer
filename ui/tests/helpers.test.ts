@@ -209,3 +209,32 @@ describe('older engines', () => {
     expect(normalizeLevels({ slots: {}, master: [-90, -90] } as never)).toMatchObject({ mics: {}, speech: {} })
   })
 })
+
+import { firstFree, hexToRgb, keyOutputSpec, parseCountdown, rgbToHex } from '../src/helpers'
+
+describe('production helpers', () => {
+  it('finds the first free number', () => {
+    expect(firstFree([])).toBe(1)
+    expect(firstFree([1, 2, 4])).toBe(3)
+  })
+  it('reads countdown minutes', () => {
+    expect(parseCountdown('5')).toBe(300_000)
+    expect(parseCountdown('1,5')).toBe(90_000)
+    expect(parseCountdown('')).toBeNull()
+    expect(parseCountdown('x')).toBeNull()
+  })
+  it('converts colours', () => {
+    expect(rgbToHex([0, 177, 64])).toBe('#00b140')
+    expect(hexToRgb('#ff00ff')).toEqual([255, 0, 255])
+  })
+  it('builds key and screen output specs', () => {
+    expect(keyOutputSpec({ what: 'fill', color: '#00ff00', target: 'decklink', arg: '1' })).toBe('key:fill:decklink:1')
+    expect(keyOutputSpec({ what: 'chroma', color: '#FF00FF', target: 'display', arg: 'wall' })).toBe('key:chroma:ff00ff:display:wall')
+    expect(keyOutputSpec({ what: 'luma', color: '', target: 'ndi', arg: 'Key' })).toBe('key:luma:ndi:Key')
+    expect(keyOutputSpec({ what: 'programme', color: '', target: 'display', arg: 'hdmi1' })).toBe('display:hdmi1')
+    expect(keyOutputSpec({ what: 'multiview', color: '', target: 'display', arg: 'mv' })).toBe('display-mv:mv')
+    expect(keyOutputSpec({ what: 'multiview', color: '', target: 'ndi', arg: 'x' })).toBeNull()
+    expect(keyOutputSpec({ what: 'fill', color: '', target: 'display', arg: 'bad name' })).toBeNull()
+    expect(keyOutputSpec({ what: 'fill', color: '', target: 'decklink', arg: 'one' })).toBeNull()
+  })
+})

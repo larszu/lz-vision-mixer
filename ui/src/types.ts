@@ -36,7 +36,54 @@ export interface Overlay {
   rect: Rect
   transition: OverlayTransition
   durationMs: number
+  keyer: Keyer
 }
+
+export type KeyMode = 'none' | 'chroma' | 'luma'
+
+/** Chroma or luma key on an overlay (all values 0..1 except the colour). */
+export interface Keyer {
+  mode: KeyMode
+  color: [number, number, number]
+  tolerance: number
+  softness: number
+  spill: number
+  clip: number
+  gain: number
+  invert: boolean
+}
+
+export interface MacroStep {
+  delayMs: number
+  command: Command
+}
+
+export interface Macro {
+  number: number
+  name: string
+  steps: MacroStep[]
+}
+
+export interface MacroActivity {
+  number: number
+  step: number
+}
+
+export interface MediaFile {
+  name: string
+  path: string
+  size: number
+  modified: number
+}
+
+export interface TimerState {
+  running: boolean
+  elapsedMs: number
+  countdownMs: number | null
+  text: string
+}
+
+export type Take = 'cut' | 'auto' | 'none'
 
 export interface Output {
   id: string
@@ -245,6 +292,18 @@ export interface State {
   graphics: Graphics
   osc: Osc
   multiview: MultiviewLayout
+  snapshots: { number: number; name: string }[]
+  macros: Macro[]
+  recording: MacroActivity | null
+  runningMacro: MacroActivity | null
+  shows: string[]
+  stills: MediaFile[]
+  clips: MediaFile[]
+  media: { stills: string; clips: string; shows: string }
+  timer: TimerState
+  failsafe: number | null
+  tallyTargets: string[]
+  displays: string[]
 }
 
 export interface Levels {
@@ -271,7 +330,7 @@ export type Command =
   | { cmd: 'setTransition'; kind?: TransitionKind; durationMs?: number; easing?: Easing }
   | { cmd: 'tbar'; value: number }
   | { cmd: 'ftb' }
-  | { cmd: 'overlay'; index: number; slot?: number | null; rect?: Rect; transition?: OverlayTransition; durationMs?: number }
+  | { cmd: 'overlay'; index: number; slot?: number | null; rect?: Rect; transition?: OverlayTransition; durationMs?: number; keyer?: Keyer }
   | { cmd: 'overlayOn'; index: number; on: boolean }
   | { cmd: 'audio'; slot: number; volume?: number; muted?: boolean; afv?: boolean; delayMs?: number }
   | { cmd: 'master'; volume?: number; muted?: boolean }
@@ -292,6 +351,24 @@ export type Command =
   | { cmd: 'gfxClear'; layer: number }
   | { cmd: 'gfxRescan' }
   | { cmd: 'setOscTargets'; targets: string[] }
+  | { cmd: 'saveSnapshot'; number: number; name?: string }
+  | { cmd: 'recallSnapshot'; number: number; take?: Take }
+  | { cmd: 'deleteSnapshot'; number: number }
+  | { cmd: 'recordMacro'; number: number; name?: string }
+  | { cmd: 'stopRecording' }
+  | { cmd: 'setMacro'; number: number; name: string; steps: MacroStep[] }
+  | { cmd: 'runMacro'; number: number }
+  | { cmd: 'stopMacro' }
+  | { cmd: 'deleteMacro'; number: number }
+  | { cmd: 'saveShow'; name: string }
+  | { cmd: 'loadShow'; name: string }
+  | { cmd: 'deleteShow'; name: string }
+  | { cmd: 'captureStill'; source: number | 'program' | 'preview'; name?: string }
+  | { cmd: 'deleteStill'; name: string }
+  | { cmd: 'pickKeyColor'; index: number; x: number; y: number }
+  | { cmd: 'timer'; action?: 'start' | 'stop' | 'reset' | 'toggle'; countdownMs?: number | null }
+  | { cmd: 'setFailsafe'; slot: number | null }
+  | { cmd: 'setTally'; targets: string[] }
 
 export type ServerMessage =
   | { type: 'state'; state: State }

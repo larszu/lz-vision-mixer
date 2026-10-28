@@ -21,7 +21,7 @@ export function Multiview({ state }: { state: State | null }) {
   }
 
   const name = (slot: number | null) => (slot == null ? '' : (state?.slots.find((s) => s.slot === slot)?.name ?? `${slot}`))
-  const mixing = !!state && (state.inTransition || state.tbar > 0)
+  const mixing = !!state && (state.inTransition || (state.tbarInverted ? state.tbar < 1 : state.tbar > 0))
   const mv = state?.multiview
   // Small tiles (many inputs) get a smaller label so names stay readable.
   const dense = !!mv && mv.tiles.length > 0 && mv.tiles[0].w / mv.width < 0.2
@@ -57,14 +57,15 @@ export function Multiview({ state }: { state: State | null }) {
               <button
                 key={tile.slot}
                 type="button"
-                className={`mv-box mv-tile ${tally ? `tally-${tally}` : ''}`}
+                className={`mv-box mv-tile ${tally ? `tally-${tally}-in-picture` : ''}`}
                 style={pct(areaBox(tile, mv))}
                 onClick={() => send({ cmd: 'preview', slot: tile.slot })}
                 onDoubleClick={() => send({ cmd: 'program', slot: tile.slot })}
                 title={`${tile.slot} ${name(tile.slot)}: ${t('Click for preview, double-click to cut to program')}`}
               >
-                <span className="mv-label">
-                  <span className="mv-num">{tile.slot}</span> {name(tile.slot)}
+                {/* Label and tally frame are drawn into the picture by the engine. */}
+                <span className="sr-only">
+                  {tile.slot} {name(tile.slot)}
                 </span>
               </button>
             )

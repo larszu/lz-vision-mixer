@@ -53,6 +53,7 @@ pub fn router(mixer: Shared) -> Router {
         .route("/mjpeg/multiview", get(mjpeg))
         .route("/output/{file}", get(output_mjpeg))
         .route("/display/{name}", get(display_page))
+        .route("/media/stills/{name}", get(still_file))
         .fallback(static_ui)
         .with_state(mixer)
 }
@@ -209,6 +210,17 @@ document.addEventListener('dblclick',()=>{{document.fullscreenElement?document.e
 </script></body></html>"#
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+async fn still_file(State(m): State<Shared>, Path(name): Path<String>) -> Response {
+    let Some(path) = m.still_path(&name) else { return StatusCode::NOT_FOUND.into_response() };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, "no-cache".to_string())], bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn mjpeg_stream(rx: tokio::sync::watch::Receiver<bytes::Bytes>) -> Response {
