@@ -57,6 +57,10 @@ pub enum TransitionKind {
     SlideLeft,
     SlideRight,
     Zoom,
+    /// Shaped wipe, see `Transition.wipe`.
+    Wipe,
+    /// Alpha video over everything; cuts underneath at its cut point.
+    Stinger,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,12 +69,25 @@ pub struct Transition {
     pub kind: TransitionKind,
     pub duration_ms: u64,
     pub easing: Easing,
+    #[serde(default)]
+    pub wipe: crate::wipe::Wipe,
+    #[serde(default)]
+    pub stinger: Option<Stinger>,
 }
 
 impl Default for Transition {
     fn default() -> Self {
-        Transition { kind: TransitionKind::Mix, duration_ms: 1000, easing: Easing::default() }
+        Transition { kind: TransitionKind::Mix, duration_ms: 1000, easing: Easing::default(), wipe: Default::default(), stinger: None }
     }
+}
+
+/// Stinger transition: a clip with alpha (`clip:<name>` or `file:<path>`);
+/// the programme cuts underneath at `cut_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stinger {
+    pub clip: String,
+    pub cut_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -387,7 +404,14 @@ pub enum Command {
     Cut,
     Auto,
     #[serde(rename_all = "camelCase")]
-    SetTransition { kind: Option<TransitionKind>, duration_ms: Option<u64>, easing: Option<Easing> },
+    SetTransition {
+        kind: Option<TransitionKind>,
+        duration_ms: Option<u64>,
+        easing: Option<Easing>,
+        wipe: Option<crate::wipe::Wipe>,
+        #[serde(default, deserialize_with = "double_option_stinger", skip_serializing_if = "Option::is_none")]
+        stinger: Option<Option<Stinger>>,
+    },
     Tbar { value: f64 },
     Ftb,
     #[serde(rename_all = "camelCase")]
@@ -492,6 +516,13 @@ pub enum Command {
         #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
         end_cut_to: Option<Option<usize>>,
     },
+}
+
+fn double_option_stinger<'de, D>(d: D) -> Result<Option<Option<Stinger>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(d)?))
 }
 
 fn double_option_u64<'de, D>(d: D) -> Result<Option<Option<u64>>, D::Error>

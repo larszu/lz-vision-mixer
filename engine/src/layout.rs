@@ -36,6 +36,14 @@ pub fn transition(kind: TransitionKind, k: f64, w: i32, h: i32) -> (Pad, Pad) {
             }
         }
         TransitionKind::Mix => (full, Pad { alpha: a01, ..full }),
+        // The coming picture is drawn in the graphics stage (wipe mask, stinger cover); the programme keeps A.
+        TransitionKind::Wipe | TransitionKind::Stinger => {
+            if k >= 1.0 {
+                (Pad::HIDDEN, full)
+            } else {
+                (full, Pad::HIDDEN)
+            }
+        }
         // Through black: A fades out over the first half, B in over the second.
         TransitionKind::Dip => (
             Pad { alpha: (1.0 - 2.0 * a01).max(0.0), ..full },

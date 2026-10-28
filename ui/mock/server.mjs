@@ -46,7 +46,7 @@ const state = {
   ],
   program: 1,
   preview: 2,
-  transition: { kind: 'mix', durationMs: 1000, easing: { family: 'cubic', direction: 'inOut' } },
+  transition: { kind: 'mix', durationMs: 1000, easing: { family: 'cubic', direction: 'inOut' }, wipe: { pattern: 'right', softness: 0.04 }, stinger: null },
   inTransition: false,
   tbar: 0,
   tbarInverted: false,
@@ -543,6 +543,8 @@ function apply(c) {
       vfaSim.manual()
       break
     case 'setTransition':
+      if (c.wipe) state.transition.wipe = c.wipe
+      if ('stinger' in c) state.transition.stinger = c.stinger
       if (c.kind) state.transition.kind = c.kind
       if (typeof c.durationMs === 'number') state.transition.durationMs = Math.max(0, Math.min(10000, c.durationMs))
       if (c.easing) state.transition.easing = c.easing

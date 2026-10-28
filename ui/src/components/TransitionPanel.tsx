@@ -2,9 +2,9 @@ import { useRef, useState } from 'react'
 import { send } from '../client'
 import { EASE_FAMILIES, ease, type Easing } from '../easing'
 import { clamp01 } from '../helpers'
-import { kindLabels, t } from '../i18n'
-import { TRANSITION_KINDS, type State, type TransitionKind } from '../types'
-import { NumberField, Panel, Segmented } from './ui'
+import { kindLabels, t, wipeLabels } from '../i18n'
+import { TRANSITION_KINDS, WIPE_PATTERNS, type State, type TransitionKind, type WipePattern } from '../types'
+import { NumberField, Panel, RangeField, Segmented } from './ui'
 
 export function CurvePreview({ easing }: { easing: Easing }) {
   const W = 96
@@ -127,6 +127,59 @@ export function TransitionPanel({ state }: { state: State }) {
               ))}
             </select>
           </label>
+          {tr.kind === 'wipe' && (
+            <div className="transition-extra">
+              <label className="field">
+                <span>{t('Shape')}</span>
+                <select value={tr.wipe.pattern} onChange={(e) => send({ cmd: 'setTransition', wipe: { ...tr.wipe, pattern: e.target.value as WipePattern } })}>
+                  {WIPE_PATTERNS.map((p) => (
+                    <option key={p} value={p}>
+                      {wipeLabels()[p]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <RangeField
+                label={t('Soft edge')}
+                value={tr.wipe.softness}
+                min={0}
+                max={0.3}
+                step={0.005}
+                format={(v) => `${Math.round(v * 100)} %`}
+                onChange={(softness) => send({ cmd: 'setTransition', wipe: { ...tr.wipe, softness } })}
+              />
+            </div>
+          )}
+          {tr.kind === 'stinger' && (
+            <div className="transition-extra">
+              <label className="field">
+                <span>{t('Stinger clip')}</span>
+                <select
+                  value={tr.stinger?.clip ?? ''}
+                  onChange={(e) => send({ cmd: 'setTransition', stinger: e.target.value ? { clip: e.target.value, cutMs: tr.stinger?.cutMs ?? 500 } : null })}
+                >
+                  <option value="">{t('Choose a clip with alpha…')}</option>
+                  {state.clips.map((c) => (
+                    <option key={c.name} value={`clip:${c.name}`}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {tr.stinger && (
+                <NumberField
+                  label={t('Cut point')}
+                  unit="ms"
+                  min={0}
+                  max={10000}
+                  step={20}
+                  value={tr.stinger.cutMs}
+                  onCommit={(v) => tr.stinger && send({ cmd: 'setTransition', stinger: { ...tr.stinger, cutMs: Math.round(v) } })}
+                />
+              )}
+              <p className="hint">{state.clips.length ? t('A clip with transparency (e.g. ProRes 4444, PNG or VP9 with alpha) plays over everything; the programme cuts underneath at the cut point.') : t('Put stinger clips into the clips folder (Media).')}</p>
+            </div>
+          )}
           <NumberField
             label={t('Duration')}
             unit="ms"

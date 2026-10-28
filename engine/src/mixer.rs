@@ -48,8 +48,12 @@ pub const MV_H: i32 = 720;
 const MV_FPS: i32 = 25;
 const Z_PROGRAM: u32 = 10;
 const Z_COMING: u32 = 11;
+const Z_TR: u32 = 20;
 const Z_OVERLAY: u32 = 40;
 const Z_GFX: u32 = 60;
+const Z_STINGER: u32 = 80;
+const GFX_STINGER: usize = 8;
+const FOREVER: u64 = u64::MAX;
 const Z_FTB: u32 = 90;
 /// Multiview tiles are scaled to this size before their label is drawn, so
 /// labels look the same however many tiles there are.
@@ -68,6 +72,10 @@ fn p_main(n: usize) -> usize {
 }
 fn p_overlay(n: usize, index: usize) -> usize {
     n * 10 + index
+}
+/// Graphics-stage pad of an input during a wipe.
+fn p_tr(n: usize) -> usize {
+    n * 10 + 3
 }
 fn p_tile(n: usize) -> usize {
     n * 10
@@ -295,6 +303,8 @@ pub struct Mixer {
     pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
     /// Label text drawn on each multiview tile.
     labels: Mutex<BTreeMap<usize, String>>,
+    /// Stinger clip, prerolled and paused at its start, ready to go.
+    stinger: Mutex<Option<Runner>>,
     /// Web inputs: input → (URL, frame port) the graphics app renders into.
     web: Mutex<BTreeMap<usize, (String, u16)>>,
     /// Last frame per input (or when it was started): a source that stalls
@@ -336,6 +346,7 @@ fn main_launch(f: &Format) -> String {
          pgmt. ! queue ! intervideosink channel=pgm sync=false \
          pgmt. ! {leaky} ! {mv_rate} ! mv.sink_0 \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! gfx.sink_{GFX_FTB} \
+         intervideosrc channel=stinger timeout={FOREVER} ! {caps_a} ! queue ! gfx.sink_{GFX_STINGER} \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! pgm.sink_1 \
          compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 ! queue ! tee name=mvt \
          mvt. ! queue \
@@ -377,6 +388,7 @@ fn slot_branch(f: &Format, n: usize) -> String {
          t{n}. ! {leaky} name=q_pgm_{n} \
          {} \
          {} \
+         t{n}. ! valve name=v_tr_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzwipe name=w_{n} ! queue name=q_tr_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 20\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
          interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! tee name=at{n} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n} \
@@ -565,6 +577,7 @@ impl Mixer {
             labels: Mutex::new(BTreeMap::new()),
             last_frame: Arc::new(Mutex::new(BTreeMap::new())),
             web: Mutex::new(BTreeMap::new()),
+            stinger: Mutex::new(None),
             me: me.clone(),
         });
         mixer.rescan_media();
@@ -620,6 +633,10 @@ impl Mixer {
             }
         }
         self.set_pad(&self.mv, 0, Pad { alpha: 1.0, x: MV_W / 2, y: 0, w: MV_W / 2, h: MV_H / 2 }, 1);
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::HIDDEN, Z_STINGER);
+        if let Some(p) = self.pad(&self.gfx, GFX_STINGER) {
+            p.set_property("zorder", Z_STINGER);
+        }
         self.set_pad(&self.mv, MV_RED, Pad::HIDDEN, 0);
         self.set_pad(&self.mv, MV_GREEN, Pad::HIDDEN, 0);
         let _ = (w, h);
@@ -632,11 +649,38 @@ impl Mixer {
             let p = if c.program == Some(n) { Pad::full(w, h) } else { Pad::HIDDEN };
             self.set_pad(&self.pgm, p_main(n), p, Z_PROGRAM);
         }
+        self.apply_wipe(c, None);
         self.apply_tiles(c);
+    }
+
+    /// The wipe branch: open for the preview input while a wipe is selected
+    /// (so the first frame is there when it starts), shown during the wipe.
+    fn apply_wipe(&self, c: &Core, k: Option<f64>) {
+        let wiping = c.transition.kind == TransitionKind::Wipe;
+        let full = Pad::full(self.format.width, self.format.height);
+        for n in c.slot_numbers() {
+            let coming = wiping && c.preview == Some(n);
+            if let Some(v) = self.main.by_name(&format!("v_tr_{n}")) {
+                if v.property::<bool>("drop") == coming {
+                    v.set_property("drop", !coming);
+                }
+            }
+            let shown = match k {
+                Some(k) if coming && k > 0.0 && k < 1.0 => {
+                    if let Some(e) = self.main.by_name(&format!("w_{n}")) {
+                        crate::wipe::apply(&e, c.transition.wipe, k);
+                    }
+                    full
+                }
+                _ => Pad::HIDDEN,
+            };
+            self.set_pad(&self.gfx, p_tr(n), shown, Z_TR);
+        }
     }
 
     fn apply_transition(&self, c: &Core, kind: TransitionKind, k: f64) {
         let (w, h) = (self.format.width, self.format.height);
+        self.apply_wipe(c, (kind == TransitionKind::Wipe).then_some(k));
         let (a, b) = layout::transition(kind, k, w, h);
         for n in c.slot_numbers() {
             if c.program == Some(n) {
@@ -657,6 +701,9 @@ impl Mixer {
                 Pad::HIDDEN
             };
             self.set_pad(&self.mv, p_pvw(n), p, 2);
+        }
+        if !c.in_transition {
+            self.apply_wipe(c, None);
         }
         self.apply_tiles(c);
     }
@@ -1034,11 +1081,28 @@ impl Mixer {
             }
             Command::Cut => self.cut()?,
             Command::Auto => self.auto()?,
-            Command::SetTransition { kind, duration_ms, easing } => {
+            Command::SetTransition { kind, duration_ms, easing, wipe, stinger } => {
                 let mut c = self.core.lock().unwrap();
+                if c.in_transition && (kind.is_some() || stinger.is_some()) {
+                    bail!("a transition is running");
+                }
                 if let Some(k) = kind {
                     c.transition.kind = k;
                 }
+                if let Some(w) = wipe {
+                    c.transition.wipe = crate::wipe::Wipe { softness: w.softness.clamp(0.0, 0.5), ..w };
+                }
+                let stinger_changed = stinger.is_some();
+                if let Some(st) = stinger {
+                    c.transition.stinger = st;
+                }
+                self.apply_wipe(&c, None);
+                let want = (c.transition.kind == TransitionKind::Stinger).then(|| c.transition.stinger.clone()).flatten();
+                drop(c);
+                if stinger_changed || kind.is_some() {
+                    self.prepare_stinger(want)?;
+                }
+                let mut c = self.core.lock().unwrap();
                 if let Some(d) = duration_ms {
                     c.transition.duration_ms = d.min(60_000);
                 }
@@ -1466,8 +1530,9 @@ impl Mixer {
         let bin = gst::parse::bin_from_description(&slot_branch(&self.format, n), false)?;
         bin.set_property("name", format!("slot{n}"));
         let amix = self.main.by_name("amix").context("amix")?;
-        let links: [(&str, &gst::Element, usize); 6] = [
+        let links: [(&str, &gst::Element, usize); 7] = [
             ("pgm", &self.pgm, p_main(n)),
+            ("tr", &self.gfx, p_tr(n)),
             ("ov1", &self.gfx, p_overlay(n, 1)),
             ("ov2", &self.gfx, p_overlay(n, 2)),
             ("tile", &self.mv, p_tile(n)),
@@ -1491,6 +1556,9 @@ impl Mixer {
             }
             if name.starts_with("ov") {
                 sink.set_property("zorder", Z_OVERLAY + if *name == "ov1" { 1 } else { 2 });
+            }
+            if *name == "tr" {
+                sink.set_property("zorder", Z_TR);
             }
             bin.static_pad(name).context("ghost")?.link(&sink)?;
         }
@@ -1739,11 +1807,17 @@ impl Mixer {
                 .map_err(anyhow::Error::from)
                 .and_then(|e| e.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline")))
                 .and_then(|p| {
+                    // The end is taken from the picture (see below): the pipeline only ends when
+                    // every sink has, and a clip without sound never feeds its audio branch.
                     let me = self.me.clone();
-                    Runner::start_media(p, false, on_event, move || match me.upgrade() {
-                        Some(m) => m.player_end(slot, epoch),
-                        None => EosAction::End,
-                    })
+                    let weak = p.downgrade();
+                    on_video_eos(&p, &format!("in{slot}"), move || {
+                        let (Some(m), Some(p)) = (me.upgrade(), weak.upgrade()) else { return };
+                        if let EosAction::Seek(ms) = m.player_end(slot, epoch) {
+                            seek_media(&p, ms, true);
+                        }
+                    });
+                    Runner::start_media(p, false, on_event, || EosAction::Hold)
                 }),
             (None, None) => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
@@ -1872,6 +1946,10 @@ impl Mixer {
             if c.preview.is_none() || c.preview == c.program {
                 bail!("nothing new on preview");
             }
+            if c.transition.kind == TransitionKind::Stinger && c.program.is_some() {
+                drop(c);
+                return self.run_stinger();
+            }
             if c.transition.kind == TransitionKind::Cut || c.transition.duration_ms == 0 || c.program.is_none() {
                 drop(c);
                 return self.cut();
@@ -1956,7 +2034,7 @@ impl Mixer {
                 c.in_transition = true;
             }
             let kind = match c.transition.kind {
-                TransitionKind::Cut => TransitionKind::Mix,
+                TransitionKind::Cut | TransitionKind::Stinger => TransitionKind::Mix,
                 k => k,
             };
             c.trans_k = k;
@@ -2261,6 +2339,9 @@ impl Mixer {
         if let Some(kb) = self.keybus.lock().unwrap().take() {
             kb.runner.stop();
         }
+        if let Some(st) = self.stinger.lock().unwrap().take() {
+            st.stop();
+        }
         let _ = self.main.set_state(gst::State::Null);
     }
 
@@ -2463,6 +2544,15 @@ impl Mixer {
             }
             if let Some(t) = saved.transition {
                 c.transition = t;
+                let want = (c.transition.kind == TransitionKind::Stinger).then(|| c.transition.stinger.clone()).flatten();
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    if let Some(m) = me.upgrade() {
+                        if let Err(e) = m.prepare_stinger(want) {
+                            tracing::warn!("stinger: {e:#}");
+                        }
+                    }
+                });
             }
             for o in saved.overlays {
                 if let Some(rt) = c.overlays.get_mut(o.index.wrapping_sub(1)) {
@@ -3402,6 +3492,96 @@ impl Mixer {
         Ok(())
     }
 
+    // ── stinger ─────────────────────────────────────────────────────────
+
+    /// Loads the stinger clip and stands it on its first frame (or drops it).
+    fn prepare_stinger(&self, st: Option<crate::state::Stinger>) -> Result<()> {
+        if let Some(old) = self.stinger.lock().unwrap().take() {
+            old.stop();
+        }
+        let Some(st) = st else { return Ok(()) };
+        let spec = self.media_spec(&st.clip)?;
+        let path = spec.strip_prefix("file:").ok_or_else(|| anyhow!("a stinger is a clip: clip:<name> or file:<path>"))?;
+        let uri = gst::glib::filename_to_uri(path, None)?.to_string();
+        // Video with its alpha into the stinger channel; its sound is not used.
+        let launch = format!(
+            "uridecodebin3 uri={} name=d d. ! videoconvert ! videoscale ! videorate ! {} ! queue ! intervideosink channel=stinger async=false",
+            specs::q(&uri),
+            self.format.caps("AYUV")
+        );
+        let pipeline = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        let me = self.me.clone();
+        // End of the stinger: hide it, back to the start for the next one.
+        on_video_eos(&pipeline, "stinger", move || {
+            if let Some(m) = me.upgrade() {
+                m.stinger_done();
+            }
+        });
+        let runner = Runner::start_media(
+            pipeline,
+            false,
+            |ev| {
+                if let Event::Error(e) = ev {
+                    tracing::error!("stinger: {e}");
+                }
+            },
+            || EosAction::Hold,
+        )?;
+        let _ = runner.pipeline.set_state(gst::State::Paused);
+        let _ = runner.pipeline.state(gst::ClockTime::from_seconds(3));
+        *self.stinger.lock().unwrap() = Some(runner);
+        Ok(())
+    }
+
+    /// AUTO with a stinger: it plays over everything, the programme cuts
+    /// underneath at the cut point.
+    fn run_stinger(&self) -> Result<()> {
+        let (pipeline, cut_ms, epoch) = {
+            let mut c = self.core.lock().unwrap();
+            if c.in_transition {
+                return Ok(());
+            }
+            let Some(st) = c.transition.stinger.clone() else {
+                drop(c);
+                return self.cut();
+            };
+            let g = self.stinger.lock().unwrap();
+            let Some(r) = g.as_ref() else {
+                drop(g);
+                drop(c);
+                tracing::warn!("stinger not ready, cutting");
+                return self.cut();
+            };
+            c.trans_epoch += 1;
+            c.in_transition = true;
+            (r.pipeline.clone(), st.cut_ms, c.trans_epoch)
+        };
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::full(self.format.width, self.format.height), Z_STINGER);
+        pipeline.set_state(gst::State::Playing)?;
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(cut_ms));
+            let Some(m) = me.upgrade() else { return };
+            {
+                let c = m.core.lock().unwrap();
+                if c.trans_epoch != epoch {
+                    return;
+                }
+            }
+            m.finish_transition(epoch);
+        });
+        self.notify();
+        Ok(())
+    }
+
+    fn stinger_done(&self) {
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::HIDDEN, Z_STINGER);
+        if let Some(r) = self.stinger.lock().unwrap().as_ref() {
+            seek_media(&r.pipeline, 0, false);
+        }
+        self.notify();
+    }
+
     // ── media player ────────────────────────────────────────────────────
 
     /// End of a clip or its out point: loop, next item, or stand still.
@@ -3698,6 +3878,25 @@ impl Mixer {
             e.set_property("text", &text);
         }
     }
+}
+
+/// Calls `f` (on a thread of its own) whenever the picture of a pipeline ends:
+/// end-of-stream reaching its inter video sink on `channel`.
+fn on_video_eos(pipeline: &gst::Pipeline, channel: &str, f: impl Fn() + Send + Sync + 'static) {
+    let sink = pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+        e.factory().is_some_and(|fa| fa.name() == "intervideosink") && e.property::<String>("channel") == channel
+    });
+    let Some(pad) = sink.and_then(|e| e.static_pad("sink")) else { return };
+    let f = Arc::new(f);
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(e)) = &info.data {
+            if e.type_() == gst::EventType::Eos {
+                let f = f.clone();
+                std::thread::spawn(move || f());
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Writes JSON next to the target and renames it into place.

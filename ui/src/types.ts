@@ -3,7 +3,18 @@ import type { Easing } from './easing'
 
 export type { EaseFamily, EaseDirection, Easing } from './easing'
 
-export type TransitionKind = 'cut' | 'mix' | 'dip' | 'pushLeft' | 'pushRight' | 'slideLeft' | 'slideRight' | 'zoom'
+export type TransitionKind = 'cut' | 'mix' | 'dip' | 'pushLeft' | 'pushRight' | 'slideLeft' | 'slideRight' | 'zoom' | 'wipe' | 'stinger'
+
+export type WipePattern = 'right' | 'left' | 'down' | 'up' | 'barnDoor' | 'circle' | 'diamond' | 'box'
+export interface Wipe {
+  pattern: WipePattern
+  softness: number
+}
+/** Alpha clip over everything; the programme cuts underneath at cutMs. */
+export interface Stinger {
+  clip: string
+  cutMs: number
+}
 export type OverlayTransition = 'cut' | 'fade' | 'flyLeft' | 'flyRight' | 'flyTop' | 'flyBottom' | 'zoom'
 
 export interface Format {
@@ -302,7 +313,7 @@ export interface State {
   slots: Slot[]
   program: number | null
   preview: number | null
-  transition: { kind: TransitionKind; durationMs: number; easing: Easing }
+  transition: { kind: TransitionKind; durationMs: number; easing: Easing; wipe: Wipe; stinger: Stinger | null }
   inTransition: boolean
   tbar: number
   tbarInverted?: boolean
@@ -357,7 +368,7 @@ export type Command =
   | { cmd: 'program'; slot: number }
   | { cmd: 'cut' }
   | { cmd: 'auto' }
-  | { cmd: 'setTransition'; kind?: TransitionKind; durationMs?: number; easing?: Easing }
+  | { cmd: 'setTransition'; kind?: TransitionKind; durationMs?: number; easing?: Easing; wipe?: Wipe; stinger?: Stinger | null }
   | { cmd: 'tbar'; value: number }
   | { cmd: 'ftb' }
   | { cmd: 'overlay'; index: number; slot?: number | null; rect?: Rect; transition?: OverlayTransition; durationMs?: number; keyer?: Keyer }
@@ -419,5 +430,6 @@ export type ServerMessage =
   | { type: 'perf'; perf: Perf }
   | { type: 'error'; message: string }
 
-export const TRANSITION_KINDS: TransitionKind[] = ['cut', 'mix', 'dip', 'pushLeft', 'pushRight', 'slideLeft', 'slideRight', 'zoom']
+export const TRANSITION_KINDS: TransitionKind[] = ['cut', 'mix', 'dip', 'pushLeft', 'pushRight', 'slideLeft', 'slideRight', 'zoom', 'wipe', 'stinger']
+export const WIPE_PATTERNS: WipePattern[] = ['right', 'left', 'down', 'up', 'barnDoor', 'circle', 'diamond', 'box']
 export const OVERLAY_TRANSITIONS: OverlayTransition[] = ['cut', 'fade', 'flyLeft', 'flyRight', 'flyTop', 'flyBottom', 'zoom']

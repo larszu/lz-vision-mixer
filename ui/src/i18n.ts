@@ -1,7 +1,7 @@
 // Source language is English; German is the first translation.
 import type { Need } from './helpers'
 import type { TargetProblem } from './osc'
-import type { OverlayTransition, TransitionKind } from './types'
+import type { OverlayTransition, TransitionKind, WipePattern } from './types'
 
 const de: Record<string, string> = {
   // Header and connection
@@ -416,6 +416,23 @@ const de: Record<string, string> = {
   'Room counts up to 80 % of the whole machine, other programs included.': 'Gerechnet wird bis 80 % des ganzen Rechners, andere Programme eingeschlossen.',
 
   // Production: show, media, keyer, key outputs, tally
+  'Wipe': 'Wipe',
+  'Stinger': 'Stinger',
+  'From the left': 'Von links',
+  'From the right': 'Von rechts',
+  'From the top': 'Von oben',
+  'From the bottom': 'Von unten',
+  'Barn door': 'Scheunentor',
+  'Circle': 'Kreis',
+  'Diamond': 'Raute',
+  'Box': 'Rechteck',
+  'Shape': 'Form',
+  'Soft edge': 'Weiche Kante',
+  'Stinger clip': 'Stinger-Clip',
+  'Choose a clip with alpha…': 'Clip mit Alpha wählen …',
+  'Cut point': 'Schnittpunkt',
+  'A clip with transparency (e.g. ProRes 4444, PNG or VP9 with alpha) plays over everything; the programme cuts underneath at the cut point.': 'Ein Clip mit Transparenz (z. B. ProRes 4444, PNG oder VP9 mit Alpha) läuft über allem; das Programm schneidet darunter am Schnittpunkt.',
+  'Put stinger clips into the clips folder (Media).': 'Stinger-Clips in den Clip-Ordner legen (Medien).',
   'Web page': 'Webseite',
   'A web page as a picture, rendered by the graphics app (no sound)': 'Eine Webseite als Bild, gerendert von der Grafik-App (ohne Ton)',
   'Triggers': 'Trigger',
@@ -604,6 +621,19 @@ export const kindLabels = (): Record<TransitionKind, string> => ({
   slideLeft: t('Slide left'),
   slideRight: t('Slide right'),
   zoom: t('Zoom'),
+  wipe: t('Wipe'),
+  stinger: t('Stinger'),
+})
+
+export const wipeLabels = (): Record<WipePattern, string> => ({
+  right: t('From the left'),
+  left: t('From the right'),
+  down: t('From the top'),
+  up: t('From the bottom'),
+  barnDoor: t('Barn door'),
+  circle: t('Circle'),
+  diamond: t('Diamond'),
+  box: t('Box'),
 })
 
 export const overlayTransitionLabels = (): Record<OverlayTransition, string> => ({

@@ -19,6 +19,7 @@ mod specs;
 mod strip_element;
 mod triggers;
 mod tsl;
+mod wipe;
 mod state;
 mod vfa;
 
@@ -69,6 +70,7 @@ async fn main() -> Result<()> {
     gstreamer::init().context("GStreamer is not installed or cannot start")?;
     strip_element::register().context("cannot register the channel strip")?;
     keyer::register().context("cannot register the keyer")?;
+    wipe::register().context("cannot register the wipe")?;
     let format = format::Format::parse(&args.format)?;
     let config = if args.no_config {
         None

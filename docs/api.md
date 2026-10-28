@@ -20,7 +20,12 @@ type EaseFamily = 'linear'|'sine'|'quad'|'cubic'|'quart'|'quint'|'expo'|'circ'|'
 type EaseDirection = 'in'|'out'|'inOut'
 interface Easing { family: EaseFamily; direction: EaseDirection }
 
-type TransitionKind = 'cut'|'mix'|'dip'|'pushLeft'|'pushRight'|'slideLeft'|'slideRight'|'zoom'
+type TransitionKind = 'cut'|'mix'|'dip'|'pushLeft'|'pushRight'|'slideLeft'|'slideRight'|'zoom'|'wipe'|'stinger'
+// Transition also carries wipe: { pattern: 'right'|'left'|'down'|'up'|'barnDoor'|'circle'|'diamond'|'box'; softness: 0..0.5 }
+// and stinger: { clip: 'clip:<name>'|'file:<path>'; cutMs } | null — set with setTransition { wipe, stinger }.
+// Wipe: the coming input is drawn over the programme with the shape as its alpha, then cut; follows the T-bar.
+// Stinger: the clip (with alpha; its sound is not used) plays over everything, the programme cuts underneath
+// at cutMs; prepared paused on its first frame so it starts at once. The T-bar mixes instead.
 
 interface Format { width: number; height: number; fps: number; name: string } // e.g. 1920, 1080, 50, "1080p50"
 
