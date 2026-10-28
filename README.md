@@ -49,6 +49,7 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
   - `srt://host:port?mode=listener` — H.264/AAC in MPEG-TS
   - `rtmp://server/app/key`
   - `record:<file>.mp4` (H.264/AAC; the index is rewritten every five seconds, so a crash still leaves a playable file) or `record:<file>.mov` (ProRes 422 HQ, 24-bit PCM)
+  - `iso:<folder>` — ISO recording: every input with its own sound and the programme, each as its own file, started and stopped together
   - `key:<signal>:<target>` — overlays and graphics as a signal another mixer keys on: fill, key (matte), luma key over black or chroma key over a colour (both work over one cable, e.g. one HDMI), to DeckLink, NDI or a screen; `decklink-key:<n>` puts fill and key on two connectors of one card, `ndi-alpha:<name>` sends NDI with alpha
   - `display:<name>` / `display-mv:<name>` — programme or multiview on any screen, also one behind a DisplayLink adapter (base M1/M2 Macs drive only one external display natively); the graphics app opens it full screen on a chosen display
   - Hardware encoders when present: VideoToolbox (macOS), NVENC, Quick Sync; otherwise x264.

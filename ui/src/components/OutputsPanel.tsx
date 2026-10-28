@@ -16,11 +16,12 @@ export function OutputsPanel({ state }: { state: State }) {
   const [spec, setSpec] = useState('')
   const [picking, setPicking] = useState(false)
   const recording = spec.trim().startsWith('record:')
+  const iso = spec.trim().startsWith('iso:')
   const browse = async () => {
     setPicking(true)
-    const r = await pickPath('save')
+    const r = await pickPath(iso ? 'folder' : 'save')
     setPicking(false)
-    if ('path' in r) setSpec(`record:${r.path}`)
+    if ('path' in r) setSpec(iso ? `iso:${r.path}` : `record:${r.path}`)
     input.current?.focus()
   }
   const input = useRef<HTMLInputElement>(null)
@@ -73,7 +74,7 @@ export function OutputsPanel({ state }: { state: State }) {
             autoComplete="off"
           />
         </label>
-        {recording && (
+        {(recording || iso) && (
           <button type="button" className="btn" disabled={picking} onClick={browse} title={t('Choose where to record. Opens on the computer running the engine.')}>
             <Icon name="folder" size={16} />
             {picking ? t('Waiting for the dialog…') : t('Browse…')}
@@ -84,6 +85,7 @@ export function OutputsPanel({ state }: { state: State }) {
         </button>
       </form>
       {need && !needMet(need, caps) && <p className="hint hint-warn">{needLabel(need)}</p>}
+      {iso && <p className="hint">{t('Every input with a source and the programme, each into its own file in this folder, started and stopped together.')}</p>}
       <div className="presets" role="group" aria-label={t('Presets')}>
         {OUTPUT_PRESETS.map((p) => {
           const ok = needMet(p.need, caps)

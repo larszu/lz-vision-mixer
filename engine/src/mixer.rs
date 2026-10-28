@@ -95,6 +95,9 @@ struct OverlayRt {
 struct OutputRt {
     out: Output,
     runner: Option<Runner>,
+    /// Its own branch of the programme audio: an inter-audio channel hands
+    /// every sample to one reader only, so outputs cannot share one.
+    tap: Option<gst::Bin>,
 }
 
 struct Core {
@@ -335,7 +338,7 @@ fn main_launch(f: &Format) -> String {
          videotestsrc is-live=true pattern=solid-color foreground-color=0xffe0301e ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_RED} \
          videotestsrc is-live=true pattern=solid-color foreground-color=0xff2fb84a ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_GREEN} \
          mvt. ! queue leaky=downstream max-size-buffers=1 ! videorate ! video/x-raw,framerate=15/1 ! jpegenc quality=70 ! appsink name=mvjpeg max-buffers=1 drop=true sync=false \
-         audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! queue ! interaudiosink channel=pgma sync=false \
+         audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! tee name=pgmat ! queue ! fakesink sync=false async=false \
          audiotestsrc is-live=true wave=silence ! {AUDIO_CAPS} ! amix.sink_0 "
     );
     for l in 1..=GFX_LAYERS {
@@ -367,7 +370,8 @@ fn slot_branch(f: &Format, n: usize) -> String {
          {} \
          t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 20\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
-         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n}",
+         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! tee name=at{n} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n} \
+         at{n}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=aiso{n} sync=false async=false",
         ov(1),
         ov(2)
     )
@@ -1902,42 +1906,52 @@ impl Mixer {
     }
 
     fn add_output(&self, spec: String) -> Result<()> {
-        // Audio devices are built from the device monitor, not a launch line.
-        let device_pipeline = match spec.strip_prefix("audio:") {
-            Some(id) => {
-                let c = self.core.lock().unwrap();
-                let dev = c
-                    .out_devices
-                    .iter()
-                    .find(|d| d.info.id == id)
-                    .ok_or_else(|| anyhow!("audio output '{id}' not found"))?;
-                Some(devices::output_pipeline(dev)?)
-            }
-            None => None,
-        };
-        let plan = match device_pipeline {
-            Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
-            None => specs::output(&spec, &self.format, has)?,
-        };
         let display = specs::display_name(&spec);
         if let Some(d) = &display {
             if self.displays.lock().unwrap().contains_key(d) {
                 bail!("a screen output named '{d}' exists already");
             }
         }
-        if specs::uses_key_bus(&spec) {
-            self.keybus_up()?;
-        }
         let id = {
             let mut c = self.core.lock().unwrap();
             let id = format!("o{}", c.next_output);
             c.next_output += 1;
-            c.outputs.push(OutputRt {
-                out: Output { id: id.clone(), spec: spec.clone(), status: OutputStatus::Starting, error: None },
-                runner: None,
-            });
             id
         };
+        let audio = format!("pgma_{id}");
+        // Audio devices are built from the device monitor, not a launch line.
+        let device_pipeline = match spec.strip_prefix("audio:") {
+            Some(dev_id) => {
+                let c = self.core.lock().unwrap();
+                let dev = c
+                    .out_devices
+                    .iter()
+                    .find(|d| d.info.id == dev_id)
+                    .ok_or_else(|| anyhow!("audio output '{dev_id}' not found"))?;
+                Some(devices::output_pipeline(dev, &audio)?)
+            }
+            None => None,
+        };
+        let plan = match device_pipeline {
+            Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
+            None => match spec.strip_prefix("iso:") {
+                Some(folder) => self.iso_plan(folder, &audio)?,
+                None => specs::output(&spec, &self.format, has, &audio)?,
+            },
+        };
+        if specs::uses_key_bus(&spec) {
+            self.keybus_up()?;
+        }
+        let tap = if device_pipeline.is_some() || plan.launch.contains(&format!("channel={audio}")) {
+            Some(self.add_audio_tap(&audio)?)
+        } else {
+            None
+        };
+        self.core.lock().unwrap().outputs.push(OutputRt {
+            out: Output { id: id.clone(), spec: spec.clone(), status: OutputStatus::Starting, error: None },
+            runner: None,
+            tap,
+        });
         let me = self.me.clone();
         let id2 = id.clone();
         let on_event = move |ev| {
@@ -1993,6 +2007,45 @@ impl Mixer {
         Ok(())
     }
 
+    /// ISO recording: every input that has a source, and the programme, each
+    /// into a file of its own, started and stopped together.
+    fn iso_plan(&self, folder: &str, pgm_audio: &str) -> Result<specs::OutputPlan> {
+        let inputs: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().filter(|s| s.info.spec.is_some()).map(|s| (s.info.slot, s.info.name.clone())).collect()
+        };
+        if self.core.lock().unwrap().outputs.iter().any(|o| o.out.spec.starts_with("iso:")) {
+            bail!("an ISO recording is running already");
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        specs::iso(folder, &inputs, &self.format, has, pgm_audio, stamp)
+    }
+
+    /// A branch of the programme audio into its own inter-audio channel.
+    fn add_audio_tap(&self, channel: &str) -> Result<gst::Bin> {
+        let bin = gst::parse::bin_from_description(
+            &format!("queue leaky=downstream max-size-buffers=50 ! interaudiosink channel={channel} sync=false async=false"),
+            true,
+        )?;
+        self.main.add(&bin)?;
+        let tee = self.main.by_name("pgmat").context("pgmat")?;
+        let src = tee.request_pad_simple("src_%u").context("tee pad")?;
+        src.link(&bin.static_pad("sink").context("tap sink")?)?;
+        bin.sync_state_with_parent()?;
+        Ok(bin)
+    }
+
+    fn remove_audio_tap(&self, bin: gst::Bin) {
+        if let Some(peer) = bin.static_pad("sink").and_then(|p| p.peer()) {
+            let _ = peer.unlink(&bin.static_pad("sink").unwrap());
+            if let Some(tee) = peer.parent_element() {
+                tee.release_request_pad(&peer);
+            }
+        }
+        let _ = bin.set_state(gst::State::Null);
+        let _ = self.main.remove(&bin);
+    }
+
     /// Screen output: every JPEG from the pipeline goes to /output/<name>.mjpg.
     fn attach_display(&self, r: &Runner, name: &str) {
         let Some(sink) = r.pipeline.by_name("disp").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) else { return };
@@ -2036,6 +2089,9 @@ impl Mixer {
         };
         if let Some(r) = rt.runner {
             r.stop();
+        }
+        if let Some(t) = rt.tap {
+            self.remove_audio_tap(t);
         }
         if let Some(d) = specs::display_name(&rt.out.spec) {
             self.displays.lock().unwrap().remove(&d);

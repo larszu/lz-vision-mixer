@@ -227,8 +227,8 @@ fn video_in(f: &Format, channel: &str) -> String {
     format!("intervideosrc channel={channel} ! {} ! queue", f.caps(VIDEO_FORMAT))
 }
 
-fn audio_in() -> String {
-    format!("interaudiosrc channel=pgma {INTER_AUDIO} ! {AUDIO_CAPS} ! queue")
+fn audio_in(channel: &str) -> String {
+    format!("interaudiosrc channel={channel} {INTER_AUDIO} ! {AUDIO_CAPS} ! queue")
 }
 
 /// First available element of a list, with its settings for a given bitrate.
@@ -262,6 +262,45 @@ fn aac(has: &impl Fn(&str) -> bool) -> Result<String> {
     bail!("no AAC encoder available")
 }
 
+/// One MP4 recording (H.264/AAC) of a video and an audio inter channel; the
+/// muxer is named `m<tag>`. The index is refreshed every 5 s like `record:`.
+fn mp4_branch(path: &str, video: &str, audio: &str, tag: &str, f: &Format, has: &impl Fn(&str) -> bool) -> Result<String> {
+    Ok(format!(
+        "mp4mux name=m{tag} reserved-max-duration=43200000000000 reserved-moov-update-period=5000000000 ! filesink location={} \
+         intervideosrc channel={video} ! {} ! queue ! videoconvert ! {} ! h264parse ! queue ! m{tag}. \
+         interaudiosrc channel={audio} {INTER_AUDIO} ! {AUDIO_CAPS} ! queue ! audioconvert ! {} ! aacparse ! queue ! m{tag}. ",
+        q(path),
+        f.caps(VIDEO_FORMAT),
+        h264(has, 20000, f)?,
+        aac(has)?
+    ))
+}
+
+/// ISO recording into `folder`: one file per input and one of the programme,
+/// all in one pipeline so they start and stop together. Names:
+/// `iso-<stamp>-<nn>-<input name>.mp4` and `iso-<stamp>-PGM.mp4`.
+pub fn iso(folder: &str, inputs: &[(usize, String)], f: &Format, has: impl Fn(&str) -> bool, pgm_audio: &str, stamp: u64) -> Result<OutputPlan> {
+    if folder.trim().is_empty() {
+        bail!("iso:<folder>");
+    }
+    let dir = std::path::Path::new(folder.trim());
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("cannot create {}: {e}", dir.display()))?;
+    if inputs.is_empty() {
+        bail!("no input has a source to record");
+    }
+    let clean = |s: &str| -> String {
+        s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect::<String>()
+    };
+    let mut launch = String::new();
+    for (n, name) in inputs {
+        let path = dir.join(format!("iso-{stamp}-{n:02}-{}.mp4", clean(name)));
+        launch.push_str(&mp4_branch(&path.to_string_lossy(), &format!("in{n}"), &format!("aiso{n}"), &n.to_string(), f, &has)?);
+    }
+    let path = dir.join(format!("iso-{stamp}-PGM.mp4"));
+    launch.push_str(&mp4_branch(&path.to_string_lossy(), "pgm", pgm_audio, "pgm", f, &has)?);
+    Ok(OutputPlan { launch, needs_eos: true })
+}
+
 pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
     ["vtenc_h264_hw", "nvh264enc", "qsvh264enc", "x264enc", "vtenc_prores", "avenc_prores_ks", "avenc_aac", "fdkaacenc", "voaacenc"]
         .into_iter()
@@ -270,7 +309,7 @@ pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
-pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<OutputPlan> {
+pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str) -> Result<OutputPlan> {
     let (kind, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let plan = |launch: String, needs_eos| Ok(OutputPlan { launch, needs_eos });
     match kind {
@@ -292,7 +331,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
             plan(
                 format!(
                     "{video} ! videoconvert ! decklinkvideosink device-number={n} mode={mode} {} ! audioconvert ! decklinkaudiosink device-number={n}",
-                    audio_in()
+                    audio_in(audio)
                 ),
                 false,
             )
@@ -307,7 +346,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                     "ndisinkcombiner name=c ! ndisink ndi-name={} {} ! videoconvert ! video/x-raw,format=UYVY ! c.video {} ! audioconvert ! c.audio",
                     q(name),
                     video_in(f, "pgm"),
-                    audio_in()
+                    audio_in(audio)
                 ),
                 false,
             )
@@ -322,7 +361,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                     q(spec),
                     video_in(f, "pgm"),
                     h264(&has, 6000, f)?,
-                    audio_in(),
+                    audio_in(audio),
                     aac(&has)?
                 ),
                 false,
@@ -334,7 +373,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                 q(spec),
                 video_in(f, "pgm"),
                 h264(&has, 6000, f)?,
-                audio_in(),
+                audio_in(audio),
                 aac(&has)?
             ),
             false,
@@ -357,7 +396,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                         "qtmux name=m ! filesink location={} {} ! {prores} ! queue ! m. {} ! audioconvert ! audio/x-raw,format=S24LE ! queue ! m.",
                         q(rest),
                         video_in(f, "pgm"),
-                        audio_in()
+                        audio_in(audio)
                     ),
                     true,
                 )
@@ -371,7 +410,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                         q(rest),
                         video_in(f, "pgm"),
                         h264(&has, 20000, f)?,
-                        audio_in(),
+                        audio_in(audio),
                         aac(&has)?
                     ),
                     true,
@@ -521,7 +560,7 @@ mod tests {
     fn missing_plugins_are_reported_not_attempted() {
         let f = Format::parse("1080p50").unwrap();
         assert!(input("decklink:0", &f, 1, none).unwrap_err().to_string().contains("DeckLink"));
-        assert!(output("ndi:x", &f, none).is_err());
+        assert!(output("ndi:x", &f, none, "pgma").is_err());
     }
 
     #[test]
@@ -532,7 +571,7 @@ mod tests {
     #[test]
     fn decklink_output_uses_the_mixer_mode() {
         let f = Format::parse("1080p59.94").unwrap();
-        let p = output("decklink:1", &f, all).unwrap();
+        let p = output("decklink:1", &f, all, "pgma").unwrap();
         assert!(p.launch.contains("device-number=1 mode=1080p5994"));
     }
 
@@ -561,7 +600,7 @@ mod tests {
     fn key_outputs_parse() {
         use crate::keyer::KeySignal;
         let f = Format::parse("1080p50").unwrap();
-        let p = output("key:fill:decklink:1", &f, all).unwrap();
+        let p = output("key:fill:decklink:1", &f, all, "pgma").unwrap();
         assert!(p.launch.contains("channel=key") && p.launch.contains("lzkeyout") && p.launch.contains("device-number=1"));
         assert_eq!(key_signal("key:fill:decklink:1"), Some(KeySignal::FILL));
         assert_eq!(key_signal("key:luma:40:display:wall"), Some(KeySignal::Over { color: [0, 0, 0], lift: 40 }));
@@ -570,14 +609,34 @@ mod tests {
         assert_eq!(display_name("key:key:display:matte").as_deref(), Some("matte"));
         assert_eq!(display_name("display:hdmi2").as_deref(), Some("hdmi2"));
         assert_eq!(display_name("decklink:1"), None);
-        assert!(output("key:glow:display:x", &f, all).is_err());
-        assert!(output("key:fill", &f, all).is_err());
-        assert!(output("display:bad name", &f, all).is_err());
-        let p = output("decklink-key:0", &f, all).unwrap();
+        assert!(output("key:glow:display:x", &f, all, "pgma").is_err());
+        assert!(output("key:fill", &f, all, "pgma").is_err());
+        assert!(output("display:bad name", &f, all, "pgma").is_err());
+        let p = output("decklink-key:0", &f, all, "pgma").unwrap();
         assert!(p.launch.contains("keyer-mode=external") && p.launch.contains("BGRA"));
         assert!(uses_key_bus("ndi-alpha:Gfx") && !uses_key_bus("display:x"));
-        let p = output("display-mv:wall", &f, all).unwrap();
+        let p = output("display-mv:wall", &f, all, "pgma").unwrap();
         assert!(p.launch.contains("channel=mv") && p.launch.contains("appsink name=disp"));
+    }
+
+    #[test]
+    fn every_output_reads_its_own_audio() {
+        let f = Format::parse("1080p50").unwrap();
+        let p = output("record:/tmp/x.mp4", &f, all, "pgma_o7").unwrap();
+        assert!(p.launch.contains("interaudiosrc channel=pgma_o7"));
+    }
+
+    #[test]
+    fn iso_records_each_input_and_the_programme() {
+        let f = Format::parse("1080p50").unwrap();
+        let dir = std::env::temp_dir().join(format!("lzvm-iso-{}", std::process::id()));
+        let p = iso(dir.to_str().unwrap(), &[(1, "Cam A".into()), (3, "Gäste/Tisch".into())], &f, all, "pgma_o2", 42).unwrap();
+        assert!(p.needs_eos);
+        for want in ["channel=in1 ", "channel=aiso1 ", "channel=in3 ", "channel=aiso3 ", "channel=pgm ", "channel=pgma_o2 ", "iso-42-01-Cam_A.mp4", "iso-42-03-Gäste_Tisch.mp4", "iso-42-PGM.mp4"] {
+            assert!(p.launch.contains(want), "{want}");
+        }
+        assert!(iso(dir.to_str().unwrap(), &[], &f, all, "a", 1).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

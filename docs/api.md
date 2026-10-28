@@ -314,7 +314,10 @@ Feedback goes to every target in `state.osc.targets` (`{ cmd: 'setOscTargets'; t
 | `key:<signal>:<target>` | The key bus — both overlays (keyed) and the graphics layers on transparent — as a signal another mixer can key on. Signals: `fill` (picture over black), `key` (matte: white where the picture is), `luma[:lift]` (fill over black, keyed-in parts lifted to at least Y `lift`, default 32, so a downstream luma key keeps dark graphics; one cable), `chroma[:rrggbb]` (fill over a key colour, default `00ff00`; one cable). Targets: `decklink:<n>`, `ndi:<name>`, `display:<name>`. E.g. `key:fill:decklink:1` + `key:key:decklink:2`, or `key:luma:display:hdmi2`. Fade to black fades the key bus too. |
 | `decklink-key:<n>` | Fill and key on two connectors of one DeckLink card (its external keyer) |
 | `ndi-alpha:<name>` | The key bus as NDI with alpha |
+| `iso:<folder>` | ISO recording: every input that has a source (picture and its own pre-fader sound) and the programme, each as `iso-<stamp>-<nn>-<name>.mp4` / `iso-<stamp>-PGM.mp4` in the folder, H.264/AAC, started and stopped together. One at a time. |
 | `audio:<AudioDevice.id>` | Programme audio to an audio interface, headphones or a virtual device (BlackHole, Dante Virtual Soundcard) — e.g. into the intercom's Program channel or for monitoring |
+
+Every output gets its own branch of the programme audio (an inter-audio channel hands each sample to one reader only; outputs sharing one would each lose part of the sound).
 
 ## Multiview layout (1280×720)
 

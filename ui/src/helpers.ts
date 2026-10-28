@@ -242,6 +242,7 @@ export const OUTPUT_PRESETS: SpecPreset[] = [
   { label: 'SRT listener', spec: 'srt://0.0.0.0:9100?mode=listener', need: 'srt' },
   { label: 'RTMP stream', spec: 'rtmp://a.rtmp.youtube.com/live2/', need: 'encoder', partial: true },
   { label: 'Recording', spec: 'record:/tmp/lz-vision-mixer.mp4', need: 'encoder' },
+  { label: 'ISO recording (every input)', spec: 'iso:/tmp/lz-vision-mixer-iso', need: 'encoder' },
 ]
 
 /** Output spec for an audio device (docs/api.md, Output specs). */
@@ -261,6 +262,7 @@ export function specNeed(spec: string): Need | undefined {
   if (s.startsWith('ndi:')) return 'ndi'
   if (s.startsWith('srt://')) return 'srt'
   if (s.startsWith('st2110:')) return 'st2110'
+  if (s.startsWith('iso:')) return 'encoder'
   if (s.startsWith('screen:')) return 'screen'
   if (s.startsWith('whep:')) return 'whep'
   return undefined

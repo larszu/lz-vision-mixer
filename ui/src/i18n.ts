@@ -416,6 +416,8 @@ const de: Record<string, string> = {
   'Room counts up to 80 % of the whole machine, other programs included.': 'Gerechnet wird bis 80 % des ganzen Rechners, andere Programme eingeschlossen.',
 
   // Production: show, media, keyer, key outputs, tally
+  'ISO recording (every input)': 'ISO-Aufnahme (jeder Eingang)',
+  'Every input with a source and the programme, each into its own file in this folder, started and stopped together.': 'Jeder Eingang mit Quelle und das Programm, jeweils als eigene Datei in diesem Ordner, gemeinsam gestartet und gestoppt.',
   'A screen output with this name exists already.': 'Eine Bildschirm-Ausgabe mit diesem Namen gibt es schon.',
   'A show keeps inputs, mics, snapshots, macros and settings in one file.': 'Eine Show hält Eingänge, Mikrofone, Snapshots, Makros und Einstellungen in einer Datei.',
   'All inputs, mics, snapshots and macros are replaced by the show. Outputs keep running.': 'Alle Eingänge, Mikrofone, Snapshots und Makros werden durch die Show ersetzt. Ausgänge laufen weiter.',
