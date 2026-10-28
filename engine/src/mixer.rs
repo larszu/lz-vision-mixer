@@ -4,10 +4,15 @@
 //! Inputs and mics are added and removed while running; each is a bin of its
 //! own in the main pipeline. Per input n: intervideosrc in<n> → tee → five pads:
 //!   programme compositor  sink_<10n>      (the on-air layer)
-//!   programme compositor  sink_<10n+1>    (overlay 1, if this slot is chosen)
-//!   programme compositor  sink_<10n+2>    (overlay 2)
-//!   multiview compositor  sink_<10n>      (tile)
+//!   graphics compositor   sink_<10n+1>    (overlay 1, keyed, if this slot is chosen)
+//!   graphics compositor   sink_<10n+2>    (overlay 2)
+//!   multiview compositor  sink_<10n>      (tile, with its label)
 //!   multiview compositor  sink_<10n+1>    (big preview, if this slot is on preview)
+//! Overlays sit in the graphics stage because only there alpha survives: a
+//! keyed overlay needs it. A valve keeps the overlay branches of every input
+//! that is not chosen shut, so their conversion and keyer cost nothing.
+//! The key bus — overlays and graphics on transparent, for fill/key outputs —
+//! is a pipeline of its own that only runs while a key output exists.
 //! and its audio into the audio mixer at sink_<n>; mic m at sink_<MIC_PAD+m>.
 //! Programme sink_1 is a black live source that keeps the compositor ticking
 //! with no inputs; multiview sink_0 is the programme; fade to black sits in
@@ -15,6 +20,8 @@
 //! relinked while on air, and a pad with alpha 0 costs the compositor nothing.
 
 use crate::easing::{ease, Easing};
+use crate::keyer;
+use crate::production::{self as prod, Folders, Macro, MacroActivity, MacroStep, Snapshot, Take, Timer};
 use crate::format::Format;
 use crate::layout::{self, Pad};
 use crate::runner::{Event, Runner};
@@ -41,7 +48,16 @@ const MV_FPS: i32 = 25;
 const Z_PROGRAM: u32 = 10;
 const Z_COMING: u32 = 11;
 const Z_OVERLAY: u32 = 40;
+const Z_GFX: u32 = 60;
 const Z_FTB: u32 = 90;
+/// Multiview tiles are scaled to this size before their label is drawn, so
+/// labels look the same however many tiles there are.
+const TILE_W: i32 = 320;
+const TILE_H: i32 = 180;
+/// Tally frame around a multiview tile, in pixels.
+const TALLY_BORDER: i32 = 3;
+const MV_RED: usize = 2;
+const MV_GREEN: usize = 3;
 const GFX_FTB: usize = 9;
 const MAX_DELAY_MS: u32 = 500;
 const MIC_PAD: usize = 100_000;
@@ -116,6 +132,37 @@ struct Core {
     /// Highest input / mic number ever used in this run: numbers are not reused.
     last_slot: usize,
     last_mic: usize,
+    snapshots: BTreeMap<usize, Snapshot>,
+    macros: BTreeMap<usize, Macro>,
+    recording: Option<Recording>,
+    /// Macro running: number and current step (1-based).
+    running_macro: Option<(usize, usize)>,
+    macro_epoch: u64,
+    timer: Timer,
+    failsafe: Option<usize>,
+    tally_targets: Vec<String>,
+    stills: Vec<prod::MediaFile>,
+    clips: Vec<prod::MediaFile>,
+    shows: Vec<String>,
+}
+
+struct Recording {
+    number: usize,
+    name: String,
+    steps: Vec<MacroStep>,
+    last: Instant,
+}
+
+/// The key bus pipeline: overlays and graphics on transparent.
+struct KeyBus {
+    runner: Runner,
+    comp: gst::Element,
+    /// Input each overlay source reads ("in3"), to switch only on change.
+    chan: [String; OVERLAYS],
+    /// Last overlay pads before fade to black.
+    ov: [Pad; OVERLAYS],
+    gfx_on: [bool; GFX_LAYERS],
+    ftb: f64,
 }
 
 struct MicRt {
@@ -191,6 +238,14 @@ struct Saved {
     /// Learned cost per input and per mic (percent of one core).
     #[serde(default)]
     costs: Option<(f64, f64)>,
+    #[serde(default)]
+    snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    macros: Vec<Macro>,
+    #[serde(default)]
+    failsafe: Option<usize>,
+    #[serde(default)]
+    tally_targets: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +279,12 @@ pub struct Mixer {
     pub perf: watch::Sender<crate::perf::Perf>,
     frames: Arc<std::sync::atomic::AtomicU64>,
     model: Mutex<crate::perf::Model>,
+    folders: Folders,
+    keybus: Mutex<Option<KeyBus>>,
+    /// Screen outputs: latest JPEG per name, for /output/<name>.mjpg.
+    pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
+    /// Label text drawn on each multiview tile.
+    labels: Mutex<BTreeMap<usize, String>>,
     me: Weak<Mixer>,
 }
 
@@ -261,7 +322,14 @@ fn main_launch(f: &Format) -> String {
          pgmt. ! {leaky} ! {mv_rate} ! mv.sink_0 \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! gfx.sink_{GFX_FTB} \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! pgm.sink_1 \
-         compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 ! queue ! tee name=mvt \
+         compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 \
+           ! textoverlay text=PREVIEW halignment=position valignment=position xpos=0.01 ypos=0.45 font-desc=\"Sans Bold 11\" shaded-background=true \
+           ! textoverlay text=PROGRAMME halignment=position valignment=position xpos=0.51 ypos=0.45 font-desc=\"Sans Bold 11\" shaded-background=true \
+           ! clockoverlay halignment=center valignment=top time-format=\"%H:%M:%S\" font-desc=\"Sans Bold 13\" shaded-background=true \
+           ! textoverlay name=mvtimer text=\"\" halignment=center valignment=top ypad=38 font-desc=\"Sans Bold 13\" shaded-background=true \
+           ! queue ! tee name=mvt \
+         videotestsrc is-live=true pattern=solid-color foreground-color=0xffe0301e ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_RED} \
+         videotestsrc is-live=true pattern=solid-color foreground-color=0xff2fb84a ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_GREEN} \
          mvt. ! queue ! intervideosink channel=mv sync=false \
          mvt. ! queue leaky=downstream max-size-buffers=1 ! videorate ! video/x-raw,framerate=15/1 ! jpegenc quality=70 ! appsink name=mvjpeg max-buffers=1 drop=true sync=false \
          audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! queue ! interaudiosink channel=pgma sync=false \
@@ -282,18 +350,53 @@ fn main_launch(f: &Format) -> String {
 /// get ghost pads (pgm, ov1, ov2, tile, pvw, audio) linked to the mixers.
 fn slot_branch(f: &Format, n: usize) -> String {
     let caps = f.caps(VIDEO_FORMAT);
+    let caps_a = f.caps("AYUV");
     let mv_rate = format!("videorate ! video/x-raw,framerate={MV_FPS}/1");
     let leaky = "queue leaky=downstream max-size-buffers=3";
     let lvl = "interval=100000000 post-messages=true";
+    let ov = |i: usize| {
+        format!("t{n}. ! valve name=v_ov{i}_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzkey name=k_ov{i}_{n} ! queue name=q_ov{i}_{n}")
+    };
     format!(
         "intervideosrc channel=in{n} ! {caps} ! tee name=t{n} \
          t{n}. ! {leaky} name=q_pgm_{n} \
-         t{n}. ! {leaky} name=q_ov1_{n} \
-         t{n}. ! {leaky} name=q_ov2_{n} \
-         t{n}. ! {leaky} ! {mv_rate} ! queue name=q_tile_{n} \
+         {} \
+         {} \
+         t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 14\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
-         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n}"
+         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n}",
+        ov(1),
+        ov(2)
     )
+}
+
+/// Key bus: overlay 1 and 2 (each read from its input and keyed again) and
+/// the graphics layers, on transparent.
+fn keybus_launch(f: &Format) -> String {
+    let caps = f.caps(VIDEO_FORMAT);
+    let caps_a = f.caps("AYUV");
+    let mut s = format!(
+        "compositor name=kb background=transparent ! {caps_a} ! queue ! intervideosink channel=key sync=false \
+         videotestsrc is-live=true pattern=black ! {caps_a} ! queue ! kb.sink_0 "
+    );
+    for i in 1..=OVERLAYS {
+        s.push_str(&format!(
+            "intervideosrc name=kin{i} channel=none ! {caps} ! videoconvert ! {caps_a} ! lzkey name=kk{i} ! queue ! kb.sink_{i} "
+        ));
+    }
+    for l in 1..=GFX_LAYERS {
+        s.push_str(&format!(
+            "intervideosrc channel=gfx{l} timeout={} ! {caps_a} ! queue ! kb.sink_{} ",
+            u64::MAX,
+            10 + l
+        ));
+    }
+    s
+}
+
+/// Tile area without and with tally frame.
+fn inset(a: (i32, i32, i32, i32), b: i32) -> (i32, i32, i32, i32) {
+    (a.0 + b, a.1 + b, (a.2 - 2 * b).max(1), (a.3 - 2 * b).max(1))
 }
 
 fn mic_branch(m: usize) -> String {
@@ -352,6 +455,7 @@ impl Mixer {
                     rect: if i == 1 { Rect::FULL } else { Rect { x: 0.68, y: 0.06, w: 0.28, h: 0.28 } },
                     transition: if i == 1 { OverlayTransition::Fade } else { OverlayTransition::FlyRight },
                     duration_ms: 500,
+                    keyer: Default::default(),
                 },
                 level: 0.0,
                 epoch: 0,
@@ -395,7 +499,24 @@ impl Mixer {
             osc_targets: Vec::new(),
             last_slot: 0,
             last_mic: 0,
+            snapshots: BTreeMap::new(),
+            macros: BTreeMap::new(),
+            recording: None,
+            running_macro: None,
+            macro_epoch: 0,
+            timer: Timer::default(),
+            failsafe: None,
+            tally_targets: Vec::new(),
+            stills: Vec::new(),
+            clips: Vec::new(),
+            shows: Vec::new(),
         };
+        // Media live next to the settings file; without one, in a temporary folder.
+        let media_root = config
+            .as_ref()
+            .and_then(|c| c.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::temp_dir().join("lz-vision-mixer"));
+        let folders = Folders::under(&media_root);
         let (changed, _) = watch::channel(0u64);
         let (levels, _) = watch::channel(Levels { slots: BTreeMap::new(), master: [-90.0, -90.0], mics: BTreeMap::new(), speech: BTreeMap::new() });
         let (jpeg, _) = watch::channel(Bytes::new());
@@ -421,8 +542,13 @@ impl Mixer {
             perf,
             frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             model: Mutex::new(crate::perf::Model::default()),
+            folders,
+            keybus: Mutex::new(None),
+            displays: Mutex::new(BTreeMap::new()),
+            labels: Mutex::new(BTreeMap::new()),
             me: me.clone(),
         });
+        mixer.rescan_media();
         mixer.init_pads();
         mixer.attach_jpeg()?;
         mixer.watch_main_bus();
@@ -468,9 +594,14 @@ impl Mixer {
         }
         self.set_pad(&self.gfx, 0, Pad::full(w, h), 1);
         for l in 1..=GFX_LAYERS {
-            self.set_pad(&self.gfx, l, Pad::HIDDEN, 10 + l as u32);
+            self.set_pad(&self.gfx, l, Pad::HIDDEN, Z_GFX + l as u32);
+            if let Some(p) = self.pad(&self.gfx, l) {
+                p.set_property("zorder", Z_GFX + l as u32);
+            }
         }
         self.set_pad(&self.mv, 0, Pad { alpha: 1.0, x: MV_W / 2, y: 0, w: MV_W / 2, h: MV_H / 2 }, 1);
+        self.set_pad(&self.mv, MV_RED, Pad::HIDDEN, 0);
+        self.set_pad(&self.mv, MV_GREEN, Pad::HIDDEN, 0);
         let _ = (w, h);
     }
 
@@ -481,6 +612,7 @@ impl Mixer {
             let p = if c.program == Some(n) { Pad::full(w, h) } else { Pad::HIDDEN };
             self.set_pad(&self.pgm, p_main(n), p, Z_PROGRAM);
         }
+        self.apply_tiles(c);
     }
 
     fn apply_transition(&self, c: &Core, kind: TransitionKind, k: f64) {
@@ -506,31 +638,186 @@ impl Mixer {
             };
             self.set_pad(&self.mv, p_pvw(n), p, 2);
         }
+        self.apply_tiles(c);
     }
 
-    /// Tiles for all inputs, in list order.
+    /// Tiles for all inputs, in list order. The programme tile gets a red
+    /// frame, the preview tile a green one: a coloured pad under the tile,
+    /// which shrinks by the frame width.
     fn apply_tiles(&self, c: &Core) {
         let nums = c.slot_numbers();
-        for (n, (x, y, w, h)) in nums.iter().zip(mv_layout(nums.len())) {
+        let (mut red, mut green) = (Pad::HIDDEN, Pad::HIDDEN);
+        for (n, cell) in nums.iter().zip(mv_layout(nums.len())) {
+            let tallied = c.program == Some(*n) || c.preview == Some(*n);
+            let (x, y, w, h) = if tallied { inset(cell, TALLY_BORDER) } else { cell };
             self.set_pad(&self.mv, p_tile(*n), Pad { alpha: 1.0, x, y, w, h }, 1);
+            let frame = Pad { alpha: 1.0, x: cell.0, y: cell.1, w: cell.2, h: cell.3 };
+            if c.program == Some(*n) {
+                red = frame;
+            } else if c.preview == Some(*n) {
+                green = frame;
+            }
+        }
+        self.set_pad(&self.mv, MV_RED, red, 0);
+        self.set_pad(&self.mv, MV_GREEN, green, 0);
+    }
+
+    /// Tile labels: the input's name, set only when it changed.
+    fn apply_labels(&self) {
+        let names: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().map(|s| (s.info.slot, s.info.name.clone())).collect()
+        };
+        let mut labels = self.labels.lock().unwrap();
+        labels.retain(|n, _| names.iter().any(|(m, _)| m == n));
+        for (n, name) in names {
+            if labels.get(&n) == Some(&name) {
+                continue;
+            }
+            if let Some(e) = self.main.by_name(&format!("lbl{n}")) {
+                e.set_property("text", &name);
+                labels.insert(n, name);
+            }
         }
     }
 
     fn apply_overlay(&self, slots: &[usize], o: &OverlayRt) {
         let (w, h) = (self.format.width, self.format.height);
+        let i = o.o.index;
+        let geometry = if o.level > 0.0 { layout::overlay(o.o.transition, o.level, o.o.rect, w, h) } else { Pad::HIDDEN };
         for &n in slots {
-            let p = if o.o.slot == Some(n) && o.level > 0.0 {
-                layout::overlay(o.o.transition, o.level, o.o.rect, w, h)
-            } else {
-                Pad::HIDDEN
-            };
-            self.set_pad(&self.pgm, p_overlay(n, o.o.index), p, Z_OVERLAY + o.o.index as u32);
+            let chosen = o.o.slot == Some(n);
+            if let Some(v) = self.main.by_name(&format!("v_ov{i}_{n}")) {
+                if v.property::<bool>("drop") == chosen {
+                    v.set_property("drop", !chosen);
+                }
+            }
+            if chosen {
+                if let Some(k) = self.main.by_name(&format!("k_ov{i}_{n}")) {
+                    keyer::apply(&k, &o.o.keyer);
+                }
+            }
+            let p = if chosen { geometry } else { Pad::HIDDEN };
+            self.set_pad(&self.gfx, p_overlay(n, i), p, Z_OVERLAY + i as u32);
         }
+        self.kb_overlay(o, geometry);
     }
 
     fn apply_ftb(&self, c: &Core) {
         let p = Pad { alpha: c.ftb_level, ..Pad::full(self.format.width, self.format.height) };
         self.set_pad(&self.gfx, GFX_FTB, p, Z_FTB);
+        self.kb_ftb(c.ftb_level);
+    }
+
+    // ── key bus ─────────────────────────────────────────────────────────
+
+    fn kb_set(&self, kb: &KeyBus, pad: usize, p: Pad, z: u32) {
+        let Some(sp) = kb.comp.static_pad(&format!("sink_{pad}")) else { return };
+        let p = Pad { alpha: p.alpha * (1.0 - kb.ftb), ..p };
+        if p.alpha <= 0.0 {
+            sp.set_property("alpha", 0.0f64);
+            return;
+        }
+        sp.set_property("xpos", p.x);
+        sp.set_property("ypos", p.y);
+        sp.set_property("width", p.w.max(1));
+        sp.set_property("height", p.h.max(1));
+        sp.set_property("zorder", z);
+        sp.set_property("alpha", p.alpha.min(1.0));
+    }
+
+    fn kb_overlay(&self, o: &OverlayRt, geometry: Pad) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        let i = o.o.index;
+        let chan = o.o.slot.map(|n| format!("in{n}")).unwrap_or_else(|| "none".into());
+        if kb.chan[i - 1] != chan {
+            // An inter source reads its channel when it starts: restart it on the new one.
+            if let Some(src) = kb.runner.pipeline.by_name(&format!("kin{i}")) {
+                let _ = src.set_state(gst::State::Null);
+                src.set_property("channel", &chan);
+                let _ = src.sync_state_with_parent();
+            }
+            kb.chan[i - 1] = chan;
+        }
+        if let Some(k) = kb.runner.pipeline.by_name(&format!("kk{i}")) {
+            keyer::apply(&k, &o.o.keyer);
+        }
+        let p = if o.o.slot.is_some() { geometry } else { Pad::HIDDEN };
+        kb.ov[i - 1] = p;
+        let kb = &*kb;
+        self.kb_set(kb, i, p, Z_OVERLAY + i as u32);
+    }
+
+    fn kb_ftb(&self, level: f64) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        kb.ftb = level;
+        let kb = &*kb;
+        self.kb_all(kb);
+    }
+
+    fn kb_gfx(&self, layer: usize, on: bool) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        kb.gfx_on[layer - 1] = on;
+        let kb = &*kb;
+        self.kb_all(kb);
+    }
+
+    fn kb_all(&self, kb: &KeyBus) {
+        let full = Pad::full(self.format.width, self.format.height);
+        self.kb_set(kb, 0, Pad::HIDDEN, 0);
+        for i in 1..=OVERLAYS {
+            self.kb_set(kb, i, kb.ov[i - 1], Z_OVERLAY + i as u32);
+        }
+        for l in 1..=GFX_LAYERS {
+            let p = if kb.gfx_on[l - 1] { full } else { Pad::HIDDEN };
+            self.kb_set(kb, 10 + l, p, Z_GFX + l as u32);
+        }
+    }
+
+    /// Starts the key bus if it is not running, set up from the current state.
+    fn keybus_up(&self) -> Result<()> {
+        if self.keybus.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let runner = Runner::start(&keybus_launch(&self.format), false, false, |ev| {
+            if let Event::Error(e) = ev {
+                tracing::error!("key bus: {e}");
+            }
+        })?;
+        let comp = runner.pipeline.by_name("kb").context("kb")?;
+        let kb = KeyBus {
+            runner,
+            comp,
+            chan: std::array::from_fn(|_| "none".to_string()),
+            ov: [Pad::HIDDEN; OVERLAYS],
+            gfx_on: std::array::from_fn(|l| self.gfx_seen[l].load(Ordering::Relaxed)),
+            ftb: 0.0,
+        };
+        *self.keybus.lock().unwrap() = Some(kb);
+        let (ovs, ftb) = {
+            let c = self.core.lock().unwrap();
+            (c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect::<Vec<_>>(), c.ftb_level)
+        };
+        let (w, h) = (self.format.width, self.format.height);
+        for o in &ovs {
+            let g = if o.level > 0.0 { layout::overlay(o.o.transition, o.level, o.o.rect, w, h) } else { Pad::HIDDEN };
+            self.kb_overlay(o, g);
+        }
+        self.kb_ftb(ftb);
+        Ok(())
+    }
+
+    /// Stops the key bus when no key output needs it any more.
+    fn keybus_down_if_unused(&self) {
+        let used = self.core.lock().unwrap().outputs.iter().any(|o| specs::uses_key_bus(&o.out.spec));
+        if !used {
+            if let Some(kb) = self.keybus.lock().unwrap().take() {
+                kb.runner.stop();
+            }
+        }
     }
 
     fn apply_audio(&self, c: &Core) {
@@ -609,6 +896,22 @@ impl Mixer {
                         .collect(),
                 }
             },
+            snapshots: c.snapshots.values().map(|s| SnapshotInfo { number: s.number, name: s.name.clone() }).collect(),
+            macros: c.macros.values().cloned().collect(),
+            recording: c.recording.as_ref().map(|r| MacroActivity { number: r.number, step: r.steps.len() }),
+            running_macro: c.running_macro.map(|(number, step)| MacroActivity { number, step }),
+            shows: c.shows.clone(),
+            stills: c.stills.clone(),
+            clips: c.clips.clone(),
+            media: MediaFolders {
+                stills: self.folders.stills.to_string_lossy().to_string(),
+                clips: self.folders.clips.to_string_lossy().to_string(),
+                shows: self.folders.shows.to_string_lossy().to_string(),
+            },
+            timer: c.timer.state(),
+            failsafe: c.failsafe,
+            tally_targets: c.tally_targets.clone(),
+            displays: self.displays.lock().unwrap().keys().cloned().collect(),
         }
     }
 
@@ -635,10 +938,40 @@ impl Mixer {
                 | Command::GfxCustom { .. }
                 | Command::GfxClear { .. }
                 | Command::GfxRescan
+                | Command::CaptureStill { .. }
+                | Command::DeleteStill { .. }
+                | Command::Timer { .. }
+                | Command::RunMacro { .. }
+                | Command::StopMacro
+                | Command::DeleteShow { .. }
+                | Command::SaveShow { .. }
         );
         if matches!(cmd, Command::Program { .. } | Command::Cut | Command::Auto | Command::Tbar { .. }) {
             self.core.lock().unwrap().vfa.manual(now_ms());
         }
+        // A macro being recorded gets every command that worked, with the pause before it.
+        let record = (self.core.lock().unwrap().recording.is_some() && prod::recordable(&cmd))
+            .then(|| serde_json::to_value(&cmd).ok())
+            .flatten();
+        self.exec(cmd)?;
+        if let Some(command) = record {
+            let mut c = self.core.lock().unwrap();
+            if let Some(r) = c.recording.as_mut() {
+                let delay_ms = if r.steps.is_empty() { 0 } else { r.last.elapsed().as_millis() as u64 };
+                r.steps.push(MacroStep { delay_ms: delay_ms.min(prod::MAX_STEP_DELAY_MS), command });
+                r.last = Instant::now();
+            }
+        }
+        self.notify();
+        if persist {
+            self.save();
+        }
+        Ok(())
+    }
+
+    /// Carries out one command; no recording, saving or notifying (snapshots
+    /// and macros call this for their parts).
+    fn exec(&self, cmd: Command) -> Result<()> {
         match cmd {
             Command::AddInput { spec, name } => {
                 self.add_input(spec, name)?;
@@ -694,7 +1027,7 @@ impl Mixer {
             }
             Command::Tbar { value } => self.tbar(value)?,
             Command::Ftb => self.ftb(),
-            Command::Overlay { index, slot, rect, transition, duration_ms } => {
+            Command::Overlay { index, slot, rect, transition, duration_ms, keyer } => {
                 let i = overlay_idx(index)?;
                 let mut c = self.core.lock().unwrap();
                 if let Some(Some(s)) = slot {
@@ -718,6 +1051,9 @@ impl Mixer {
                 }
                 if let Some(d) = duration_ms {
                     o.o.duration_ms = d.min(60_000);
+                }
+                if let Some(k) = keyer {
+                    o.o.keyer = k.clamped();
                 }
                 let snapshot = OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch };
                 self.apply_overlay(&nums, &snapshot);
@@ -940,10 +1276,103 @@ impl Mixer {
                 }
                 self.core.lock().unwrap().osc_targets = clean;
             }
-        }
-        self.notify();
-        if persist {
-            self.save();
+            Command::SaveSnapshot { number, name } => self.save_snapshot(number, name)?,
+            Command::RecallSnapshot { number, take } => self.recall_snapshot(number, take.unwrap_or_default())?,
+            Command::DeleteSnapshot { number } => {
+                self.core.lock().unwrap().snapshots.remove(&number).ok_or_else(|| anyhow!("no snapshot {number}"))?;
+            }
+            Command::RecordMacro { number, name } => {
+                if number == 0 {
+                    bail!("macro numbers start at 1");
+                }
+                let mut c = self.core.lock().unwrap();
+                if c.running_macro.is_some() {
+                    bail!("a macro is running");
+                }
+                let name = name
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| c.macros.get(&number).map(|m| m.name.clone()))
+                    .unwrap_or_else(|| format!("Macro {number}"));
+                c.recording = Some(Recording { number, name, steps: Vec::new(), last: Instant::now() });
+            }
+            Command::StopRecording => {
+                let mut c = self.core.lock().unwrap();
+                let r = c.recording.take().ok_or_else(|| anyhow!("nothing is being recorded"))?;
+                c.macros.insert(r.number, Macro { number: r.number, name: r.name, steps: r.steps });
+            }
+            Command::SetMacro { number, name, steps } => {
+                if number == 0 {
+                    bail!("macro numbers start at 1");
+                }
+                let m = Macro { number, name: if name.trim().is_empty() { format!("Macro {number}") } else { name }, steps };
+                m.check()?;
+                self.core.lock().unwrap().macros.insert(number, m);
+            }
+            Command::RunMacro { number } => self.run_macro(number)?,
+            Command::StopMacro => {
+                let mut c = self.core.lock().unwrap();
+                c.macro_epoch += 1;
+                c.running_macro = None;
+            }
+            Command::DeleteMacro { number } => {
+                self.core.lock().unwrap().macros.remove(&number).ok_or_else(|| anyhow!("no macro {number}"))?;
+            }
+            Command::SaveShow { name } => self.save_show(&name)?,
+            Command::LoadShow { name } => self.load_show(&name)?,
+            Command::DeleteShow { name } => {
+                let path = Folders::inside(&self.folders.shows, &format!("{}.json", name.trim()))?;
+                std::fs::remove_file(&path).with_context(|| format!("cannot delete show '{name}'"))?;
+                self.rescan_media();
+            }
+            Command::CaptureStill { source, name } => self.capture_still(source, name)?,
+            Command::PickKeyColor { index, x, y } => self.pick_key_color(index, x, y)?,
+            Command::DeleteStill { name } => {
+                let path = Folders::inside(&self.folders.stills, &name)?;
+                std::fs::remove_file(&path).with_context(|| format!("cannot delete still '{name}'"))?;
+                self.rescan_media();
+            }
+            Command::Timer { action, countdown_ms } => {
+                let mut c = self.core.lock().unwrap();
+                if let Some(cd) = countdown_ms {
+                    c.timer.countdown_ms = cd.map(|v| v.min(86_400_000));
+                }
+                match action {
+                    Some(TimerAction::Start) => c.timer.start(),
+                    Some(TimerAction::Stop) => c.timer.stop(),
+                    Some(TimerAction::Reset) => c.timer.reset(),
+                    Some(TimerAction::Toggle) => {
+                        if c.timer.state().running {
+                            c.timer.stop()
+                        } else {
+                            c.timer.start()
+                        }
+                    }
+                    None => {}
+                }
+                let text = c.timer.state().text;
+                drop(c);
+                self.show_timer(&text);
+            }
+            Command::SetFailsafe { slot } => {
+                let mut c = self.core.lock().unwrap();
+                if let Some(s) = slot {
+                    if let Some(n) = s {
+                        c.si(n)?;
+                    }
+                    c.failsafe = s;
+                }
+            }
+            Command::SetTally { targets } => {
+                let mut clean = Vec::new();
+                for t in targets {
+                    let t = t.trim().to_string();
+                    crate::tsl::parse_target(&t)?;
+                    if !clean.contains(&t) {
+                        clean.push(t);
+                    }
+                }
+                self.core.lock().unwrap().tally_targets = clean;
+            }
         }
         Ok(())
     }
@@ -958,8 +1387,8 @@ impl Mixer {
         let amix = self.main.by_name("amix").context("amix")?;
         let links: [(&str, &gst::Element, usize); 6] = [
             ("pgm", &self.pgm, p_main(n)),
-            ("ov1", &self.pgm, p_overlay(n, 1)),
-            ("ov2", &self.pgm, p_overlay(n, 2)),
+            ("ov1", &self.gfx, p_overlay(n, 1)),
+            ("ov2", &self.gfx, p_overlay(n, 2)),
             ("tile", &self.mv, p_tile(n)),
             ("pvw", &self.mv, p_pvw(n)),
             ("audio", &amix, n),
@@ -978,6 +1407,9 @@ impl Mixer {
             // Hidden until the mixer decides otherwise; tiles get placed below.
             if *name != "audio" {
                 sink.set_property("alpha", 0.0f64);
+            }
+            if name.starts_with("ov") {
+                sink.set_property("zorder", Z_OVERLAY + if *name == "ov1" { 1 } else { 2 });
             }
             bin.static_pad(name).context("ghost")?.link(&sink)?;
         }
@@ -1065,6 +1497,9 @@ impl Mixer {
             }
             if c.vfa.cfg.wide_slot == Some(slot) {
                 c.vfa.cfg.wide_slot = None;
+            }
+            if c.failsafe == Some(slot) {
+                c.failsafe = None;
             }
             c.vfa.cfg.rules.retain(|r| r.camera != slot && r.source != format!("slot:{slot}"));
             rt
@@ -1169,7 +1604,7 @@ impl Mixer {
                     specs::InputPlan { launch: String::new(), looping: false, retry: true, name: vid.to_string() }
                 })
             }
-            None => specs::input(spec, &self.format, slot, has),
+            None => self.media_spec(spec).and_then(|s| specs::input(&s, &self.format, slot, has)),
         };
         let mut c = self.core.lock().unwrap();
         // The input may have been removed or changed meanwhile.
@@ -1229,7 +1664,7 @@ impl Mixer {
                 return;
             }
             let s = &mut c.slots[i];
-            match ev {
+            let old = match ev {
                 Event::Running => {
                     s.info.status = SlotStatus::Running;
                     s.info.error = None;
@@ -1245,7 +1680,11 @@ impl Mixer {
                     s.info.error = Some("source ended".into());
                     s.runner.take()
                 }
+            };
+            if old.is_some() {
+                self.failsafe_take(&mut c, slot);
             }
+            old
         };
         self.notify();
         if let Some(r) = old {
@@ -1472,6 +1911,15 @@ impl Mixer {
             Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
             None => specs::output(&spec, &self.format, has)?,
         };
+        let display = specs::display_name(&spec);
+        if let Some(d) = &display {
+            if self.displays.lock().unwrap().contains_key(d) {
+                bail!("a screen output named '{d}' exists already");
+            }
+        }
+        if specs::uses_key_bus(&spec) {
+            self.keybus_up()?;
+        }
         let id = {
             let mut c = self.core.lock().unwrap();
             let id = format!("o{}", c.next_output);
@@ -1511,6 +1959,16 @@ impl Mixer {
             Some(p) => Runner::start_pipeline(p, false, false, on_event),
             None => Runner::start(&plan.launch, false, plan.needs_eos, on_event),
         };
+        if let Ok(r) = &r {
+            if let Some(ko) = r.pipeline.by_name("ko") {
+                if let (Some(sig), Some(e)) = (specs::key_signal(&spec), ko.downcast_ref::<keyer::LzKeyOut>()) {
+                    e.set(sig);
+                }
+            }
+            if let Some(d) = &display {
+                self.attach_display(r, d);
+            }
+        }
         let mut c = self.core.lock().unwrap();
         let o = c.outputs.iter_mut().find(|o| o.out.id == id).unwrap();
         match r {
@@ -1520,7 +1978,32 @@ impl Mixer {
                 o.out.error = Some(format!("{e:#}"));
             }
         }
+        drop(c);
+        if specs::uses_key_bus(&spec) {
+            self.keybus_down_if_unused();
+        }
         Ok(())
+    }
+
+    /// Screen output: every JPEG from the pipeline goes to /output/<name>.mjpg.
+    fn attach_display(&self, r: &Runner, name: &str) {
+        let Some(sink) = r.pipeline.by_name("disp").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) else { return };
+        let (tx, _) = watch::channel(Bytes::new());
+        let tx2 = tx.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(buf) = sample.buffer() {
+                        if let Ok(map) = buf.map_readable() {
+                            tx2.send_replace(Bytes::copy_from_slice(map.as_slice()));
+                        }
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        self.displays.lock().unwrap().insert(name.to_string(), tx);
     }
 
     fn remove_output(&self, id: &str) -> Result<()> {
@@ -1532,6 +2015,10 @@ impl Mixer {
         if let Some(r) = rt.runner {
             r.stop();
         }
+        if let Some(d) = specs::display_name(&rt.out.spec) {
+            self.displays.lock().unwrap().remove(&d);
+        }
+        self.keybus_down_if_unused();
         Ok(())
     }
 
@@ -1542,6 +2029,9 @@ impl Mixer {
             if let Some(r) = o.runner {
                 r.stop();
             }
+        }
+        if let Some(kb) = self.keybus.lock().unwrap().take() {
+            kb.runner.stop();
         }
         let _ = self.main.set_state(gst::State::Null);
     }
@@ -1640,7 +2130,13 @@ impl Mixer {
 
     fn save(&self) {
         let Some(path) = &self.config else { return };
-        let saved = {
+        let saved = self.saved();
+        write_json(path, &saved);
+    }
+
+    /// Everything that is kept: the settings file and show files.
+    fn saved(&self) -> Saved {
+        {
             let c = self.core.lock().unwrap();
             Saved {
                 slots: c
@@ -1665,15 +2161,11 @@ impl Mixer {
                     let (a, b, measured) = self.model.lock().unwrap().costs();
                     measured.then_some((a, b))
                 },
+                snapshots: c.snapshots.values().cloned().collect(),
+                macros: c.macros.values().cloned().collect(),
+                failsafe: c.failsafe,
+                tally_targets: c.tally_targets.clone(),
             }
-        };
-        let Ok(json) = serde_json::to_vec_pretty(&saved) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
         }
     }
 
@@ -1700,6 +2192,12 @@ impl Mixer {
             ..Default::default()
         };
         let saved = self.load_saved().unwrap_or(fresh);
+        self.restore_from(saved);
+    }
+
+    /// Builds inputs, mics and settings from a settings file or a show.
+    /// Expects no inputs or mics to exist.
+    fn restore_from(&self, saved: Saved) {
         for s in &saved.slots {
             if let Err(e) = self.add_slot_branch(s.slot) {
                 tracing::error!("input {}: {e:#}", s.slot);
@@ -1752,10 +2250,21 @@ impl Mixer {
                 c.vfa = Vfa::new(crate::vfa::VfaConfig { enabled: false, ..v });
             }
             c.osc_targets = saved.osc_targets;
-            self.model.lock().unwrap().prior = saved.costs;
+            c.snapshots = saved.snapshots.into_iter().map(|s| (s.number, s)).collect();
+            c.macros = saved.macros.into_iter().filter(|m| m.check().is_ok()).map(|m| (m.number, m)).collect();
+            c.tally_targets = saved.tally_targets.into_iter().filter(|t| crate::tsl::parse_target(t).is_ok()).collect();
+            if saved.costs.is_some() {
+                self.model.lock().unwrap().prior = saved.costs;
+            }
             let nums = c.slot_numbers();
             c.program = saved.program.filter(|n| nums.contains(n));
             c.preview = saved.preview.filter(|n| nums.contains(n));
+            c.failsafe = saved.failsafe.filter(|n| nums.contains(n));
+            let ovs: Vec<OverlayRt> =
+                c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect();
+            for o in &ovs {
+                self.apply_overlay(&nums, o);
+            }
             self.apply_tiles(&c);
             self.apply_program(&c);
             self.apply_preview(&c);
@@ -1928,6 +2437,10 @@ impl Mixer {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(m) = me.upgrade() else { return };
+                // The stores are folders: files dropped in show up by themselves.
+                if m.rescan_media() {
+                    m.notify();
+                }
                 let folders: Vec<(usize, String, String)> = m
                     .core
                     .lock()
@@ -1981,9 +2494,19 @@ impl Mixer {
             let mut last_counts = (usize::MAX, usize::MAX);
             let mut slow_secs = 0;
             let mut sys_avg: std::collections::VecDeque<f64> = Default::default();
+            let mut last_timer = String::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(m) = me.upgrade() else { return };
+                m.apply_labels();
+                let t = m.core.lock().unwrap().timer.state();
+                if t.text != last_timer {
+                    m.show_timer(&t.text);
+                    if t.running {
+                        m.notify();
+                    }
+                    last_timer = t.text;
+                }
                 sys.refresh_cpu_usage();
                 sys.refresh_memory();
                 if let Some(pid) = pid {
@@ -2202,6 +2725,7 @@ impl Mixer {
                 if let (Some(sink), Some(pad)) = (r.pipeline.by_name("sink"), self.pad(&self.gfx, layer)) {
                     let seen = self.gfx_seen[layer - 1].clone();
                     let (w, h) = (f.width, f.height);
+                    let me = self.me.clone();
                     if let Some(sinkpad) = sink.static_pad("sink") {
                         sinkpad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                             if !seen.swap(true, Ordering::Relaxed) {
@@ -2210,6 +2734,13 @@ impl Mixer {
                                 pad.set_property("width", w);
                                 pad.set_property("height", h);
                                 pad.set_property("alpha", 1.0f64);
+                                // Not from the streaming thread: the key bus lock may be held elsewhere.
+                                let me = me.clone();
+                                std::thread::spawn(move || {
+                                    if let Some(m) = me.upgrade() {
+                                        m.kb_gfx(layer, true);
+                                    }
+                                });
                             }
                             gst::PadProbeReturn::Ok
                         });
@@ -2222,6 +2753,432 @@ impl Mixer {
             Err(e) => tracing::error!("graphics layer {layer}: cannot listen on port {port}: {e:#}"),
         }
     }
+}
+
+impl Mixer {
+    // ── snapshots ───────────────────────────────────────────────────────
+
+    fn save_snapshot(&self, number: usize, name: Option<String>) -> Result<()> {
+        if number == 0 {
+            bail!("snapshot numbers start at 1");
+        }
+        let mut c = self.core.lock().unwrap();
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| c.snapshots.get(&number).map(|s| s.name.clone()))
+            .unwrap_or_else(|| format!("Snapshot {number}"));
+        let snap = Snapshot {
+            number,
+            name,
+            program: c.program,
+            preview: c.preview,
+            transition: c.transition.clone(),
+            overlays: c.overlays.iter().map(|o| o.o.clone()).collect(),
+            graphics: c
+                .gfx
+                .iter()
+                .map(|l| prod::SnapGraphic {
+                    layer: l.layer,
+                    graphic_id: l.graphic_id.clone(),
+                    data: l.data.clone(),
+                    playing: l.status == GfxStatus::Playing,
+                })
+                .collect(),
+            audio: c.slots.iter().map(|s| (s.info.slot, s.info.audio.clone())).collect(),
+            mics: c
+                .mics
+                .iter()
+                .map(|m| prod::SnapMic { mic: m.info.mic, volume: m.info.volume, muted: m.info.muted, in_program: m.info.in_program })
+                .collect(),
+            master: c.master.clone(),
+        };
+        c.snapshots.insert(number, snap);
+        Ok(())
+    }
+
+    /// Settings first (audio, transition, overlay sources and keys), then
+    /// what goes on air: overlays in or out, the programme source, graphics.
+    /// Inputs that no longer exist are left out.
+    fn recall_snapshot(&self, number: usize, take: Take) -> Result<()> {
+        let snap = self.core.lock().unwrap().snapshots.get(&number).cloned().ok_or_else(|| anyhow!("no snapshot {number}"))?;
+        let (nums, overlay_moves, program_now) = {
+            let mut c = self.core.lock().unwrap();
+            let nums = c.slot_numbers();
+            c.transition = snap.transition.clone();
+            for (n, a) in &snap.audio {
+                if let Ok(i) = c.si(*n) {
+                    c.slots[i].info.audio = a.clone();
+                }
+            }
+            for m in &snap.mics {
+                if let Ok(i) = c.mi(m.mic) {
+                    let x = &mut c.mics[i].info;
+                    x.volume = m.volume;
+                    x.muted = m.muted;
+                    x.in_program = m.in_program;
+                }
+            }
+            c.master = snap.master.clone();
+            let mut moves = Vec::new();
+            for so in &snap.overlays {
+                let Some(i) = c.overlays.iter().position(|o| o.o.index == so.index) else { continue };
+                let o = &mut c.overlays[i];
+                let on_air = o.o.on_air;
+                o.o = Overlay { on_air, slot: so.slot.filter(|n| nums.contains(n)), ..so.clone() };
+                let target = so.on_air && o.o.slot.is_some();
+                if target != on_air {
+                    moves.push((i, target));
+                }
+            }
+            let ovs: Vec<OverlayRt> =
+                c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect();
+            for o in &ovs {
+                self.apply_overlay(&nums, o);
+            }
+            self.apply_audio(&c);
+            self.apply_delays(&c);
+            (nums, moves, c.program)
+        };
+        for (i, on) in overlay_moves {
+            self.overlay_on(i, on);
+        }
+        let exists = |n: &usize| nums.contains(n);
+        if let Some(p) = snap.program.filter(exists).filter(|p| program_now != Some(*p)) {
+            self.exec(Command::Preview { slot: p })?;
+            match take {
+                Take::Cut => self.cut()?,
+                Take::Auto => self.auto()?,
+                Take::None => {}
+            }
+        }
+        if take == Take::Cut {
+            if let Some(pv) = snap.preview.filter(exists) {
+                let _ = self.exec(Command::Preview { slot: pv });
+            }
+        }
+        let layers = self.core.lock().unwrap().gfx.clone();
+        for g in &snap.graphics {
+            let Some(cur) = layers.iter().find(|l| l.layer == g.layer) else { continue };
+            let layer = g.layer;
+            let r = match &g.graphic_id {
+                None if cur.graphic_id.is_some() => self.exec(Command::GfxClear { layer }),
+                None => Ok(()),
+                Some(id) => {
+                    let mut r = Ok(());
+                    if cur.graphic_id.as_ref() != Some(id) || cur.data != g.data {
+                        r = self.exec(Command::GfxLoad { layer, graphic_id: id.clone(), data: Some(g.data.clone()) });
+                    }
+                    let playing = cur.status == GfxStatus::Playing;
+                    if r.is_ok() && g.playing && (!playing || cur.graphic_id.as_ref() != Some(id)) {
+                        r = self.exec(Command::GfxPlay { layer, delta: None, goto: None, skip_animation: None });
+                    } else if r.is_ok() && !g.playing && playing {
+                        r = self.exec(Command::GfxStop { layer, skip_animation: None });
+                    }
+                    r
+                }
+            };
+            if let Err(e) = r {
+                tracing::warn!("snapshot {number}, graphics layer {layer}: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    // ── macros ──────────────────────────────────────────────────────────
+
+    /// Runs a macro's steps in order, each after its pause. A step that runs
+    /// another macro hands over to it; StopMacro or a new macro ends this one.
+    fn run_macro(&self, number: usize) -> Result<()> {
+        let (m, epoch) = {
+            let mut c = self.core.lock().unwrap();
+            if c.recording.is_some() {
+                bail!("a macro is being recorded");
+            }
+            let m = c.macros.get(&number).cloned().ok_or_else(|| anyhow!("no macro {number}"))?;
+            c.macro_epoch += 1;
+            c.running_macro = Some((number, 0));
+            (m, c.macro_epoch)
+        };
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let current = |mx: &Mixer| mx.core.lock().unwrap().macro_epoch == epoch;
+            for (i, step) in m.steps.iter().enumerate() {
+                let until = Instant::now() + Duration::from_millis(step.delay_ms);
+                loop {
+                    let Some(mx) = me.upgrade() else { return };
+                    if !current(&mx) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    drop(mx);
+                    std::thread::sleep((until - now).min(Duration::from_millis(20)));
+                }
+                let Some(mx) = me.upgrade() else { return };
+                {
+                    let mut c = mx.core.lock().unwrap();
+                    if c.macro_epoch != epoch {
+                        return;
+                    }
+                    c.running_macro = Some((number, i + 1));
+                }
+                match serde_json::from_value::<Command>(step.command.clone()) {
+                    Ok(Command::RunMacro { number: n }) if n == number => {
+                        tracing::warn!("macro {number} step {} runs itself; skipped", i + 1)
+                    }
+                    Ok(cmd) => {
+                        if matches!(cmd, Command::Program { .. } | Command::Cut | Command::Auto) {
+                            mx.core.lock().unwrap().vfa.manual(now_ms());
+                        }
+                        if let Err(e) = mx.exec(cmd) {
+                            tracing::warn!("macro {number} step {}: {e:#}", i + 1);
+                        }
+                    }
+                    Err(e) => tracing::warn!("macro {number} step {}: {e}", i + 1),
+                }
+                mx.notify();
+            }
+            if let Some(mx) = me.upgrade() {
+                {
+                    let mut c = mx.core.lock().unwrap();
+                    if c.macro_epoch == epoch {
+                        c.running_macro = None;
+                    }
+                }
+                mx.notify();
+                mx.save();
+            }
+        });
+        Ok(())
+    }
+
+    // ── shows ───────────────────────────────────────────────────────────
+
+    fn save_show(&self, name: &str) -> Result<()> {
+        let file = format!("{}.json", prod::safe_name(name)?);
+        let path = Folders::inside(&self.folders.shows, &file)?;
+        if !write_json(&path, &self.saved()) {
+            bail!("cannot write {}", path.display());
+        }
+        self.rescan_media();
+        Ok(())
+    }
+
+    /// Replaces everything with a show: inputs, mics, snapshots, macros, settings.
+    fn load_show(&self, name: &str) -> Result<()> {
+        let path = Folders::inside(&self.folders.shows, &format!("{}.json", name.trim()))?;
+        let bytes = std::fs::read(&path).with_context(|| format!("no show '{name}'"))?;
+        let saved: Saved = serde_json::from_slice(&bytes).with_context(|| format!("show '{name}' is unreadable"))?;
+        self.clear_all();
+        self.restore_from(saved);
+        Ok(())
+    }
+
+    fn clear_all(&self) {
+        {
+            let mut c = self.core.lock().unwrap();
+            c.trans_epoch += 1;
+            c.in_transition = false;
+            c.macro_epoch += 1;
+            c.running_macro = None;
+            c.recording = None;
+        }
+        let (slots, mics): (Vec<usize>, Vec<usize>) = {
+            let c = self.core.lock().unwrap();
+            (c.slot_numbers(), c.mics.iter().map(|m| m.info.mic).collect())
+        };
+        for n in slots {
+            if let Err(e) = self.remove_input(n) {
+                tracing::warn!("loading show: input {n}: {e:#}");
+            }
+        }
+        for m in mics {
+            let _ = self.remove_mic(m);
+        }
+        let mut c = self.core.lock().unwrap();
+        c.program = None;
+        c.preview = None;
+        c.failsafe = None;
+        for o in &mut c.overlays {
+            o.o.on_air = false;
+            o.level = 0.0;
+            o.epoch += 1;
+        }
+        c.snapshots.clear();
+        c.macros.clear();
+    }
+
+    // ── media stores ────────────────────────────────────────────────────
+
+    /// Reads the stills, clips and shows folders; true when something changed.
+    fn rescan_media(&self) -> bool {
+        let stills = prod::list_media(&self.folders.stills, &prod::STILL_EXT);
+        let clips = prod::list_media(&self.folders.clips, &prod::CLIP_EXT);
+        let shows: Vec<String> = prod::list_media(&self.folders.shows, &["json"])
+            .into_iter()
+            .filter_map(|f| f.name.strip_suffix(".json").map(String::from))
+            .collect();
+        let mut c = self.core.lock().unwrap();
+        let changed = c.stills != stills || c.clips != clips || c.shows != shows;
+        c.stills = stills;
+        c.clips = clips;
+        c.shows = shows;
+        changed
+    }
+
+    /// `still:<name>` and `clip:<name>` point into the stores; the spec stays
+    /// portable (shows keep the name, not the path).
+    fn media_spec(&self, spec: &str) -> Result<String> {
+        if let Some(n) = spec.strip_prefix("still:") {
+            let p = Folders::inside(&self.folders.stills, n)?;
+            if !p.exists() {
+                bail!("still '{n}' is not in the store");
+            }
+            return Ok(format!("image:{}", p.display()));
+        }
+        if let Some(n) = spec.strip_prefix("clip:") {
+            let p = Folders::inside(&self.folders.clips, n)?;
+            if !p.exists() {
+                bail!("clip '{n}' is not in the store");
+            }
+            return Ok(format!("file:{}", p.display()));
+        }
+        Ok(spec.to_string())
+    }
+
+    /// One frame of an input, the programme or the preview as PNG into the stills store.
+    fn capture_still(&self, source: StillSource, name: Option<String>) -> Result<()> {
+        let (channel, label) = {
+            let c = self.core.lock().unwrap();
+            let slot = |n: usize| -> Result<(String, String)> {
+                let i = c.si(n)?;
+                if c.slots[i].info.status != SlotStatus::Running {
+                    bail!("input {n} has no picture");
+                }
+                Ok((format!("in{n}"), c.slots[i].info.name.clone()))
+            };
+            match &source {
+                StillSource::Slot(n) => slot(*n)?,
+                StillSource::Named(s) => match s.as_str() {
+                    "program" | "programme" | "pgm" => ("pgm".to_string(), "Programme".to_string()),
+                    "preview" | "pvw" => slot(c.preview.ok_or_else(|| anyhow!("nothing on preview"))?)?,
+                    other => bail!("unknown still source '{other}': an input number, program or preview"),
+                },
+            }
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let base = prod::safe_name(&label).unwrap_or_else(|_| "Still".into());
+        let file = prod::still_name(name.as_deref(), &base, secs)?;
+        let path = Folders::inside(&self.folders.stills, &file)?;
+        let launch = format!(
+            "intervideosrc channel={channel} num-buffers=1 ! {} ! videoconvert ! pngenc ! filesink location={}",
+            self.format.caps(VIDEO_FORMAT),
+            specs::q(&path.to_string_lossy())
+        );
+        let p = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        p.set_state(gst::State::Playing).context("still capture refused to start")?;
+        let msg = p.bus().and_then(|b| {
+            b.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error])
+        });
+        let _ = p.set_state(gst::State::Null);
+        match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Eos(_)) => {}
+            Some(gst::MessageView::Error(e)) => bail!("still capture: {}", e.error()),
+            _ => bail!("still capture timed out"),
+        }
+        self.rescan_media();
+        Ok(())
+    }
+
+    /// Key colour from the overlay's source: the average of a small patch
+    /// around (x, y), each 0..1. Switches the keyer to chroma.
+    fn pick_key_color(&self, index: usize, x: f64, y: f64) -> Result<()> {
+        let i = overlay_idx(index)?;
+        let slot = self.core.lock().unwrap().overlays[i].o.slot.ok_or_else(|| anyhow!("overlay {index} has no source"))?;
+        let (w, h) = (self.format.width, self.format.height);
+        let launch = format!(
+            "intervideosrc channel=in{slot} num-buffers=1 ! {} ! videoconvert ! video/x-raw,format=RGB ! appsink name=s sync=false",
+            self.format.caps(VIDEO_FORMAT)
+        );
+        let p = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        let sink = p.by_name("s").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("appsink")?;
+        p.set_state(gst::State::Playing)?;
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5));
+        let _ = p.set_state(gst::State::Null);
+        let sample = sample.ok_or_else(|| anyhow!("no picture from input {slot}"))?;
+        let buf = sample.buffer().context("empty sample")?;
+        let map = buf.map_readable()?;
+        let data = map.as_slice();
+        // RGB rows are padded to a multiple of 4 bytes.
+        let stride = (w as usize * 3).div_ceil(4) * 4;
+        let (cx, cy) = ((x.clamp(0.0, 1.0) * (w - 1) as f64) as i32, (y.clamp(0.0, 1.0) * (h - 1) as f64) as i32);
+        let mut sum = [0u64; 3];
+        let mut n = 0u64;
+        for py in (cy - 4).max(0)..=(cy + 4).min(h - 1) {
+            for px in (cx - 4).max(0)..=(cx + 4).min(w - 1) {
+                let o = py as usize * stride + px as usize * 3;
+                if let Some(rgb) = data.get(o..o + 3) {
+                    for c in 0..3 {
+                        sum[c] += rgb[c] as u64;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            bail!("point outside the picture");
+        }
+        let color = sum.map(|v| (v / n) as u8);
+        let mut c = self.core.lock().unwrap();
+        let nums = c.slot_numbers();
+        let o = &mut c.overlays[i];
+        o.o.keyer.color = color;
+        o.o.keyer.mode = keyer::KeyMode::Chroma;
+        let snap = OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch };
+        drop(c);
+        self.apply_overlay(&nums, &snap);
+        Ok(())
+    }
+
+    // ── fail-safe, multiview timer ──────────────────────────────────────
+
+    /// The programme source failed: put the fail-safe input on air at once.
+    fn failsafe_take(&self, c: &mut Core, failed: usize) {
+        let Some(fs) = c.failsafe else { return };
+        if c.program != Some(failed) || fs == failed || c.si(fs).is_err() {
+            return;
+        }
+        tracing::warn!("input {failed} failed on air: fail-safe to input {fs}");
+        c.trans_epoch += 1;
+        c.in_transition = false;
+        c.tbar = if c.tbar_inverted { 1.0 } else { 0.0 };
+        c.preview = Some(failed);
+        c.program = Some(fs);
+        self.apply_program(c);
+        self.apply_preview(c);
+        self.apply_audio(c);
+    }
+
+    /// The timer line under the clock; empty while the timer is unused.
+    fn show_timer(&self, _text: &str) {
+        let st = self.core.lock().unwrap().timer.state();
+        let text = if st.running || st.elapsed_ms > 0 || st.countdown_ms.is_some() { st.text } else { String::new() };
+        if let Some(e) = self.main.by_name("mvtimer") {
+            e.set_property("text", &text);
+        }
+    }
+}
+
+/// Writes JSON next to the target and renames it into place.
+fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> bool {
+    let Ok(json) = serde_json::to_vec_pretty(value) else { return false };
+    let tmp = path.with_extension("json.tmp");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 /// Runs `step(eased_k, last)` every tick for `duration_ms`; stops early when

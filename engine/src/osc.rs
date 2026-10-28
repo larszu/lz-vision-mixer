@@ -85,6 +85,34 @@ pub fn parse(addr: &str, args: &[OscType]) -> Option<Action> {
                 _ => None,
             }
         }
+        ["snapshot", n, "recall"] => cmd(Command::RecallSnapshot { number: n.parse().ok()?, take: None }),
+        ["snapshot", n, "auto"] => {
+            cmd(Command::RecallSnapshot { number: n.parse().ok()?, take: Some(crate::production::Take::Auto) })
+        }
+        ["snapshot", n, "save"] => cmd(Command::SaveSnapshot { number: n.parse().ok()?, name: args.first().and_then(text) }),
+        ["macro", "stop"] => cmd(Command::StopMacro),
+        ["macro", n, "run"] => cmd(Command::RunMacro { number: n.parse().ok()? }),
+        ["macro", n, "record"] => cmd(Command::RecordMacro { number: n.parse().ok()?, name: args.first().and_then(text) }),
+        ["macro", "record", "stop"] => cmd(Command::StopRecording),
+        ["still", "capture"] => {
+            let source = match args.first() {
+                Some(OscType::String(s)) => crate::state::StillSource::Named(s.clone()),
+                Some(a) => crate::state::StillSource::Slot(num(a)? as usize),
+                None => crate::state::StillSource::Named("program".into()),
+            };
+            cmd(Command::CaptureStill { source, name: args.get(1).and_then(text) })
+        }
+        ["timer", action] => {
+            let action = match *action {
+                "start" => crate::state::TimerAction::Start,
+                "stop" => crate::state::TimerAction::Stop,
+                "reset" => crate::state::TimerAction::Reset,
+                "toggle" => crate::state::TimerAction::Toggle,
+                _ => return None,
+            };
+            cmd(Command::Timer { action: Some(action), countdown_ms: None })
+        }
+        ["show", "load"] => cmd(Command::LoadShow { name: args.first().and_then(text)? }),
         ["caption"] => Some(Action::Caption {
             text: args.first().and_then(text)?,
             layer: args.get(1).and_then(num).map(|v| v as usize),
@@ -164,6 +192,9 @@ pub fn feedback(s: &State) -> Vec<(String, OscType)> {
     for o in &s.overlays {
         out.push((format!("/lzvm/overlay/{}", o.index), OscType::Int(o.on_air as i32)));
     }
+    out.push(("/lzvm/macro".into(), OscType::Int(s.running_macro.as_ref().map(|m| m.number as i32).unwrap_or(0))));
+    out.push(("/lzvm/recording".into(), OscType::Int(s.recording.as_ref().map(|m| m.number as i32).unwrap_or(0))));
+    out.push(("/lzvm/timer".into(), OscType::String(s.timer.text.clone())));
     for l in &s.graphics.layers {
         let st = serde_json::to_value(l.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         out.push((format!("/lzvm/gfx/{}/status", l.layer), OscType::String(st)));
@@ -207,6 +238,8 @@ pub async fn run(mixer: Arc<Mixer>, listen: SocketAddr) -> anyhow::Result<()> {
     // target gets everything once.
     let mut changed = mixer.changed.subscribe();
     let mut sent: std::collections::HashMap<String, Vec<(String, OscType)>> = Default::default();
+    let mut alive = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut beat: i32 = 0;
     loop {
         let s = mixer.state();
         let now = feedback(&s);
@@ -227,8 +260,21 @@ pub async fn run(mixer: Arc<Mixer>, listen: SocketAddr) -> anyhow::Result<()> {
             sent.insert(target.clone(), now.clone());
         }
         sent.retain(|t, _| s.osc.targets.contains(t));
-        if changed.changed().await.is_err() {
-            return Ok(());
+        // Keep-alive every 5 s, like the panel link of a hardware mixer: a
+        // controller that stops hearing it knows the engine is gone.
+        tokio::select! {
+            r = changed.changed() => if r.is_err() { return Ok(()) },
+            _ = alive.tick() => {
+                beat = beat.wrapping_add(1);
+                let packet = OscPacket::Message(OscMessage { addr: "/lzvm/alive".into(), args: vec![OscType::Int(beat)] });
+                if let Ok(bytes) = rosc::encoder::encode(&packet) {
+                    for target in &s.osc.targets {
+                        if let Ok(Some(addr)) = tokio::net::lookup_host(target.as_str()).await.map(|mut a| a.next()) {
+                            let _ = sock.send_to(&bytes, addr).await;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -243,6 +289,22 @@ fn flatten(p: OscPacket, out: &mut Vec<OscMessage>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_addresses() {
+        assert_eq!(
+            parse("/lzvm/snapshot/3/recall", &[]),
+            Some(Action::Cmd(Command::RecallSnapshot { number: 3, take: None }))
+        );
+        assert_eq!(parse("/lzvm/macro/2/run", &[]), Some(Action::Cmd(Command::RunMacro { number: 2 })));
+        assert_eq!(parse("/lzvm/macro/stop", &[]), Some(Action::Cmd(Command::StopMacro)));
+        assert_eq!(
+            parse("/lzvm/still/capture", &[OscType::Int(4)]),
+            Some(Action::Cmd(Command::CaptureStill { source: crate::state::StillSource::Slot(4), name: None }))
+        );
+        assert!(matches!(parse("/lzvm/timer/toggle", &[]), Some(Action::Cmd(Command::Timer { .. }))));
+        assert_eq!(parse("/lzvm/timer/explode", &[]), None);
+    }
 
     fn p(addr: &str, args: Vec<OscType>) -> Option<Action> {
         parse(addr, &args)

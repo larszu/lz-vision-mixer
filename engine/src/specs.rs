@@ -17,7 +17,7 @@ pub const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,lay
 pub const VIDEO_FORMAT: &str = "I420";
 
 /// Quotes a value for a launch line.
-fn q(s: &str) -> String {
+pub fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -378,11 +378,123 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                 )
             }
         }
+        "display" | "display-mv" => {
+            display_check(rest)?;
+            let video = if kind == "display" {
+                video_in(f, "pgm")
+            } else {
+                format!("intervideosrc channel=mv ! video/x-raw,format={VIDEO_FORMAT},width=1280,height=720,framerate=25/1 ! queue")
+            };
+            plan(format!("{video} ! {}", display_tail()), false)
+        }
+        "decklink-key" => {
+            // Fill on the first connector, key on the second: the card's own external keyer.
+            if !has("decklinkvideosink") {
+                bail!("DeckLink support is not available (GStreamer decklink plugin missing)");
+            }
+            let n: u32 = rest.parse().map_err(|_| anyhow::anyhow!("decklink-key:<device number>"))?;
+            plan(
+                format!(
+                    "{} ! videoconvert ! video/x-raw,format=BGRA ! decklinkvideosink device-number={n} mode={} keyer-mode=external keyer-level=255",
+                    key_in(f),
+                    f.decklink_mode()
+                ),
+                false,
+            )
+        }
+        "ndi-alpha" => {
+            if !has("ndisink") {
+                bail!("NDI is not available: install the NDI runtime from ndi.video");
+            }
+            let name = if rest.is_empty() { "LZ Vision Mixer Key" } else { rest };
+            plan(format!("{} ! videoconvert ! video/x-raw,format=BGRA ! ndisink ndi-name={}", key_in(f), q(name)), false)
+        }
+        "key" => {
+            let (_, target) = split_key_spec(rest)?;
+            let head = format!("{} ! lzkeyout name=ko ! videoconvert", key_in(f));
+            let (tkind, trest) = target.split_once(':').unwrap_or((target, ""));
+            let tail = match tkind {
+                "decklink" => {
+                    if !has("decklinkvideosink") {
+                        bail!("DeckLink support is not available (GStreamer decklink plugin missing)");
+                    }
+                    let n: u32 = trest.parse().map_err(|_| anyhow::anyhow!("key:<signal>:decklink:<device number>"))?;
+                    format!("decklinkvideosink device-number={n} mode={}", f.decklink_mode())
+                }
+                "ndi" => {
+                    if !has("ndisink") {
+                        bail!("NDI is not available: install the NDI runtime from ndi.video");
+                    }
+                    let name = if trest.is_empty() { "LZ Vision Mixer Key" } else { trest };
+                    format!("video/x-raw,format=UYVY ! ndisink ndi-name={}", q(name))
+                }
+                "display" => {
+                    display_check(trest)?;
+                    display_tail()
+                }
+                other => bail!("unknown key output target '{other}': decklink, ndi or display"),
+            };
+            plan(format!("{head} ! {tail}"), false)
+        }
         "st2110" => bail!(
             "SMPTE ST 2110 output needs the Intel Media Transport Library GStreamer plugin; not wired up yet"
         ),
         _ => bail!("unknown output '{spec}'"),
     }
+}
+
+/// The key bus: overlays and graphics with their alpha.
+fn key_in(f: &Format) -> String {
+    format!("intervideosrc channel=key ! {} ! queue", f.caps("AYUV"))
+}
+
+/// Screen outputs end in JPEGs the engine serves as /output/<name>.mjpg.
+/// Through RGB, so black is black on a computer screen: JPEG is full range,
+/// the mixer works in studio range (16–235).
+fn display_tail() -> String {
+    "videoconvert ! video/x-raw,format=RGB ! jpegenc quality=92 ! appsink name=disp max-buffers=1 drop=true sync=false".to_string()
+}
+
+fn display_check(name: &str) -> Result<&str> {
+    let ok = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        bail!("screen output name: letters, digits, - and _ (got '{name}')");
+    }
+    Ok(name)
+}
+
+/// key:<signal>[:<arg>]:<target> — signal fill, key, luma[:lift] or
+/// chroma[:rrggbb]; the target starts at the first decklink:, ndi: or display:.
+fn split_key_spec(rest: &str) -> Result<(crate::keyer::KeySignal, &str)> {
+    let is_target = |t: &str| ["decklink:", "ndi:", "display:"].iter().any(|p| t.starts_with(p));
+    let cut = rest.match_indices(':').map(|(i, _)| i).find(|&i| is_target(&rest[i + 1..]));
+    let (signal, target) = match cut {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let sig = crate::keyer::parse_signal(signal)
+        .ok_or_else(|| anyhow::anyhow!("unknown key signal '{signal}': fill, key, luma[:lift] or chroma[:rrggbb]"))?;
+    if target.is_empty() {
+        bail!("key:<signal>:<target> needs a target (decklink:N, ndi:Name or display:Name)");
+    }
+    Ok((sig, target))
+}
+
+/// Outputs that read the key bus.
+pub fn uses_key_bus(spec: &str) -> bool {
+    ["key:", "decklink-key:", "ndi-alpha:"].iter().any(|p| spec.starts_with(p))
+}
+
+/// The signal a key: output turns the key bus into.
+pub fn key_signal(spec: &str) -> Option<crate::keyer::KeySignal> {
+    split_key_spec(spec.strip_prefix("key:")?).ok().map(|(s, _)| s)
+}
+
+/// Name of a screen output, if the spec is one.
+pub fn display_name(spec: &str) -> Option<String> {
+    let target = if let Some(rest) = spec.strip_prefix("key:") { split_key_spec(rest).ok()?.1 } else { spec };
+    let (k, n) = target.split_once(':')?;
+    matches!(k, "display" | "display-mv").then(|| n.to_string())
 }
 
 #[cfg(test)]
@@ -443,6 +555,29 @@ mod tests {
         assert!(p.launch.contains("capture-screen=true") && p.launch.contains("device-index=1"));
         let p = input("whep:https://x/whep/1", &f, 2, all).unwrap();
         assert!(p.launch.contains("whep-endpoint=\"https://x/whep/1\""));
+    }
+
+    #[test]
+    fn key_outputs_parse() {
+        use crate::keyer::KeySignal;
+        let f = Format::parse("1080p50").unwrap();
+        let p = output("key:fill:decklink:1", &f, all).unwrap();
+        assert!(p.launch.contains("channel=key") && p.launch.contains("lzkeyout") && p.launch.contains("device-number=1"));
+        assert_eq!(key_signal("key:fill:decklink:1"), Some(KeySignal::FILL));
+        assert_eq!(key_signal("key:luma:40:display:wall"), Some(KeySignal::Over { color: [0, 0, 0], lift: 40 }));
+        assert_eq!(key_signal("key:chroma:ff00ff:ndi:Key"), Some(KeySignal::Over { color: [255, 0, 255], lift: 0 }));
+        assert_eq!(display_name("key:luma:40:display:wall").as_deref(), Some("wall"));
+        assert_eq!(display_name("key:key:display:matte").as_deref(), Some("matte"));
+        assert_eq!(display_name("display:hdmi2").as_deref(), Some("hdmi2"));
+        assert_eq!(display_name("decklink:1"), None);
+        assert!(output("key:glow:display:x", &f, all).is_err());
+        assert!(output("key:fill", &f, all).is_err());
+        assert!(output("display:bad name", &f, all).is_err());
+        let p = output("decklink-key:0", &f, all).unwrap();
+        assert!(p.launch.contains("keyer-mode=external") && p.launch.contains("BGRA"));
+        assert!(uses_key_bus("ndi-alpha:Gfx") && !uses_key_bus("display:x"));
+        let p = output("display-mv:wall", &f, all).unwrap();
+        assert!(p.launch.contains("channel=mv") && p.launch.contains("appsink name=disp"));
     }
 
     #[test]
