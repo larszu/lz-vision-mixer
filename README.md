@@ -39,6 +39,7 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
 - **Snapshots**: the whole look by number — programme source, overlays with their key, graphics, audio — back with a cut or with its transition.
 - **Macros**: record what you do (with the pauses), edit the steps, play it back with one click, from Companion or over OSC.
 - **Shows**: inputs, mics, snapshots, macros and settings saved under a name and loaded again.
+- **Media player** on every clip input: play, pause, cue, jump, in and out point, loop, playlist, play when on air, and at the end stand still or cut to another input.
 - **Stills and clips**: one frame of any input, the preview or the programme into the stills store; stills and clips from their folders on any input. Files dropped into the folders show up by themselves.
 - **Fail-safe input**: if the programme source fails, ends, or freezes for two seconds, this input goes on air by itself.
 - **Tally in TSL UMD** 3.1 and 5.0 to multiviewers, monitor walls and tally controllers (TSL TallyMan among them), with input names as labels.

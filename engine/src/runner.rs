@@ -14,6 +14,16 @@ pub enum Event {
     Eos,
 }
 
+/// What a media pipeline does at its end.
+pub enum EosAction {
+    /// Seek to this position (ms) and play on.
+    Seek(u64),
+    /// Stay on the last frame; the pipeline and its bus keep running.
+    Hold,
+    /// Report `Event::Eos` and stop listening.
+    End,
+}
+
 pub struct Runner {
     pub pipeline: gst::Pipeline,
     stop: Arc<AtomicBool>,
@@ -41,6 +51,17 @@ impl Runner {
         needs_eos: bool,
         on_event: impl Fn(Event) + Send + 'static,
     ) -> Result<Runner> {
+        let on_eos = move || if looping { EosAction::Seek(0) } else { EosAction::End };
+        Self::start_media(pipeline, needs_eos, on_event, on_eos)
+    }
+
+    /// Like `start_pipeline`, with the end decided by `on_eos` each time.
+    pub fn start_media(
+        pipeline: gst::Pipeline,
+        needs_eos: bool,
+        on_event: impl Fn(Event) + Send + 'static,
+        on_eos: impl Fn() -> EosAction + Send + 'static,
+    ) -> Result<Runner> {
         let bus = pipeline.bus().context("pipeline without bus")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -62,17 +83,14 @@ impl Runner {
                         on_event(Event::Error(text));
                         break;
                     }
-                    gst::MessageView::Eos(_) => {
-                        if looping {
-                            let _ = pipeline.seek_simple(
-                                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-                                gst::ClockTime::ZERO,
-                            );
-                        } else {
+                    gst::MessageView::Eos(_) => match on_eos() {
+                        EosAction::Seek(ms) => seek_media(&pipeline, ms, true),
+                        EosAction::Hold => {}
+                        EosAction::End => {
                             on_event(Event::Eos);
                             break;
                         }
-                    }
+                    },
                     gst::MessageView::StateChanged(s) => {
                         if !reported_running
                             && msg.src() == Some(pipeline.upcast_ref::<gst::Object>())
@@ -108,6 +126,20 @@ impl Runner {
             }
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// Seeks a file pipeline and plays on (or stays paused). Through PAUSED: the
+/// sinks of an input run with async=false, so a flushing seek while playing
+/// would not get a new base time and the clip would race to catch up.
+pub fn seek_media(pipeline: &gst::Pipeline, ms: u64, play: bool) {
+    let _ = pipeline.set_state(gst::State::Paused);
+    let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+    let flags = if ms == 0 { gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT } else { gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE };
+    let _ = pipeline.seek_simple(flags, gst::ClockTime::from_mseconds(ms));
+    let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+    if play {
+        let _ = pipeline.set_state(gst::State::Playing);
     }
 }
 

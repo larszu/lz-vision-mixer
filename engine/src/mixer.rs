@@ -24,7 +24,8 @@ use crate::keyer;
 use crate::production::{self as prod, Folders, Macro, MacroActivity, MacroStep, Snapshot, Take, Timer};
 use crate::format::Format;
 use crate::layout::{self, Pad};
-use crate::runner::{Event, Runner};
+use crate::player::{self, Player};
+use crate::runner::{seek_media, EosAction, Event, Runner};
 use crate::devices;
 use crate::specs::{self, AUDIO_CAPS, INTER_AUDIO, VIDEO_FORMAT};
 use crate::vfa::Vfa;
@@ -196,6 +197,7 @@ fn new_slot(n: usize) -> SlotRt {
             status: SlotStatus::Empty,
             error: None,
             audio: SlotAudio::default(),
+            player: None,
         },
         runner: None,
         epoch: 0,
@@ -257,6 +259,8 @@ struct SavedSlot {
     name: String,
     spec: Option<String>,
     audio: SlotAudio,
+    #[serde(default)]
+    player: Option<Player>,
 }
 
 pub struct Mixer {
@@ -364,7 +368,7 @@ fn slot_branch(f: &Format, n: usize) -> String {
         format!("t{n}. ! valve name=v_ov{i}_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzkey name=k_ov{i}_{n} ! queue name=q_ov{i}_{n}")
     };
     format!(
-        "intervideosrc channel=in{n} ! {caps} ! tee name=t{n} \
+        "intervideosrc name=vin{n} channel=in{n} ! {caps} ! tee name=t{n} \
          t{n}. ! {leaky} name=q_pgm_{n} \
          {} \
          {} \
@@ -570,6 +574,7 @@ impl Mixer {
         }
         mixer.watch_folders();
         mixer.watch_load();
+        mixer.watch_players();
         Ok(mixer)
     }
 
@@ -1370,6 +1375,60 @@ impl Mixer {
                     c.failsafe = s;
                 }
             }
+            Command::Transport { slot, action, position_ms, index } => {
+                if action == player::Action::Item {
+                    let playing = {
+                        let c = self.core.lock().unwrap();
+                        let i = c.si(slot)?;
+                        c.slots[i].info.player.as_ref().map(|p| p.playing).ok_or_else(|| anyhow!("input {slot} plays no clip"))?
+                    };
+                    self.start_item(slot, index.ok_or_else(|| anyhow!("item needs index"))?, playing)?
+                } else {
+                    self.transport(slot, action, position_ms)?
+                }
+            }
+            Command::SetPlayer { slot, items, loop_clip, loop_list, in_ms, out_ms, play_on_program, end_cut_to } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    let i = c.si(slot)?;
+                    if let Some(Some(t)) = end_cut_to {
+                        c.si(t)?;
+                    }
+                    if let Some(it) = &items {
+                        if it.is_empty() || !it.iter().all(|x| player::is_media(x)) {
+                            bail!("playlist items must be clip:<name> or file:<path>");
+                        }
+                    }
+                    let p = c.slots[i].info.player.get_or_insert_with(|| Player { items: Vec::new(), ..Player::single("") });
+                    if let Some(v) = loop_clip {
+                        p.loop_clip = v;
+                    }
+                    if let Some(v) = loop_list {
+                        p.loop_list = v;
+                    }
+                    if let Some(v) = in_ms {
+                        p.in_ms = v;
+                    }
+                    if let Some(v) = out_ms {
+                        p.out_ms = v;
+                    }
+                    if let Some(v) = play_on_program {
+                        p.play_on_program = v;
+                    }
+                    if let Some(v) = end_cut_to {
+                        p.end_cut_to = v;
+                    }
+                    if let Some(it) = items {
+                        p.items = it;
+                        true
+                    } else {
+                        p.items.is_empty()
+                    }
+                };
+                if restart {
+                    self.start_item(slot, 0, false)?;
+                }
+            }
             Command::SetTally { targets } => {
                 let mut clean = Vec::new();
                 for t in targets {
@@ -1564,6 +1623,14 @@ impl Mixer {
             let i = c.si(slot)?;
             let s = &mut c.slots[i];
             s.epoch += 1;
+            // A clip keeps its player (playlist, in/out) while it stays the current item.
+            s.info.player = match &spec {
+                Some(sp) if player::is_media(sp) => Some(match &s.info.player {
+                    Some(p) if p.current() == Some(sp.as_str()) => p.clone(),
+                    _ => Player::single(sp),
+                }),
+                _ => None,
+            };
             s.info.spec = spec.clone();
             s.info.error = None;
             s.info.status = if spec.is_some() { SlotStatus::Starting } else { SlotStatus::Empty };
@@ -1642,10 +1709,42 @@ impl Mixer {
                 m.input_event(slot, epoch, retry, &spec_owned, ev);
             }
         };
-        let started = match prebuilt {
-            Some(p) => Runner::start_pipeline(p, false, false, on_event),
-            None => Runner::start(&plan.launch, plan.looping, false, on_event),
+        if player::is_media(spec) && c.slots[i].info.player.is_none() {
+            c.slots[i].info.player = Some(Player::single(spec));
+        }
+        let media = c.slots[i].info.player.clone();
+        // A paused clip holds its frame: the mixer's reader must not fall back to black.
+        if let Some(v) = self.main.by_name(&format!("vin{slot}")) {
+            v.set_property("timeout", if media.is_some() { u64::MAX } else { 1_000_000_000u64 });
+        }
+        let started = match (prebuilt, &media) {
+            (Some(p), _) => Runner::start_pipeline(p, false, false, on_event),
+            (None, Some(_)) => gst::parse::launch(&plan.launch)
+                .map_err(anyhow::Error::from)
+                .and_then(|e| e.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline")))
+                .and_then(|p| {
+                    let me = self.me.clone();
+                    Runner::start_media(p, false, on_event, move || match me.upgrade() {
+                        Some(m) => m.player_end(slot, epoch),
+                        None => EosAction::End,
+                    })
+                }),
+            (None, None) => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
+        if let (Ok(r), Some(p)) = (&started, &media) {
+            // Cued: stand on the in point; playing: start from there.
+            let pipeline = r.pipeline.clone();
+            let (play, start) = (p.playing, p.start_ms());
+            if !play {
+                let _ = pipeline.set_state(gst::State::Paused);
+            }
+            if start > 0 {
+                std::thread::spawn(move || {
+                    let _ = pipeline.state(gst::ClockTime::from_seconds(3));
+                    seek_media(&pipeline, start, play);
+                });
+            }
+        }
         self.last_frame.lock().unwrap().insert(slot, Instant::now());
         if let Ok(r) = &started {
             self.watch_frames(r, slot);
@@ -2226,6 +2325,7 @@ impl Mixer {
                         name: s.info.name.clone(),
                         spec: s.info.spec.clone(),
                         audio: s.info.audio.clone(),
+                        player: s.info.player.clone(),
                     })
                     .collect(),
                 transition: Some(c.transition.clone()),
@@ -2265,7 +2365,7 @@ impl Mixer {
     fn restore(&self) {
         let fresh = Saved {
             slots: (1..=8)
-                .map(|n| SavedSlot { slot: n, name: format!("Input {n}"), spec: None, audio: SlotAudio::default() })
+                .map(|n| SavedSlot { slot: n, name: format!("Input {n}"), spec: None, audio: SlotAudio::default(), player: None })
                 .collect(),
             mics: (1..=4).map(|m| new_mic(m).info).collect(),
             ..Default::default()
@@ -2298,6 +2398,11 @@ impl Mixer {
                 let mut rt = new_slot(s.slot);
                 rt.info.name = s.name;
                 rt.info.audio = s.audio;
+                rt.info.player = s.player.map(|mut p| {
+                    // A single looping background clip plays on as before; a playlist comes back cued.
+                    p.playing = p.items.len() == 1 && p.loop_clip && !p.play_on_program;
+                    p
+                });
                 if let Some(spec) = s.spec {
                     rt.info.spec = Some(spec.clone());
                     rt.info.status = SlotStatus::Starting;
@@ -3226,6 +3331,209 @@ impl Mixer {
         drop(c);
         self.apply_overlay(&nums, &snap);
         Ok(())
+    }
+
+    // ── media player ────────────────────────────────────────────────────
+
+    /// End of a clip or its out point: loop, next item, or stand still.
+    fn player_end(&self, slot: usize, epoch: u64) -> EosAction {
+        let mut c = self.core.lock().unwrap();
+        let Ok(i) = c.si(slot) else { return EosAction::End };
+        if c.slots[i].epoch != epoch {
+            return EosAction::End;
+        }
+        let Some(p) = c.slots[i].info.player.clone() else { return EosAction::End };
+        match player::at_end(&p) {
+            player::End::Loop => EosAction::Seek(p.start_ms()),
+            player::End::Next(n) => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    if let Some(m) = me.upgrade() {
+                        let _ = m.start_item(slot, n, true);
+                        m.notify();
+                    }
+                });
+                EosAction::Hold
+            }
+            player::End::Hold => {
+                if let Some(pl) = c.slots[i].info.player.as_mut() {
+                    pl.playing = false;
+                    pl.ended = true;
+                }
+                if let Some(r) = &c.slots[i].runner {
+                    let _ = r.pipeline.set_state(gst::State::Paused);
+                }
+                if let Some(t) = p.end_cut_to.filter(|t| *t != slot && c.si(*t).is_ok()) {
+                    if c.program == Some(slot) && !c.in_transition {
+                        c.trans_epoch += 1;
+                        c.preview = Some(slot);
+                        c.program = Some(t);
+                        self.apply_program(&c);
+                        self.apply_preview(&c);
+                        self.apply_audio(&c);
+                    }
+                }
+                drop(c);
+                self.notify();
+                EosAction::Hold
+            }
+        }
+    }
+
+    /// Starts playlist item `index` on the input, playing or cued.
+    fn start_item(&self, slot: usize, index: usize, play: bool) -> Result<()> {
+        let (spec, old) = {
+            let mut c = self.core.lock().unwrap();
+            let i = c.si(slot)?;
+            let s = &mut c.slots[i];
+            let p = s.info.player.as_mut().ok_or_else(|| anyhow!("input {slot} has no player"))?;
+            let spec = p.items.get(index).cloned().ok_or_else(|| anyhow!("no item {}", index + 1))?;
+            p.index = index;
+            p.playing = play;
+            p.ended = false;
+            p.position_ms = 0;
+            p.duration_ms = None;
+            s.epoch += 1;
+            s.info.spec = Some(spec.clone());
+            s.info.status = SlotStatus::Starting;
+            s.info.error = None;
+            (spec, s.runner.take())
+        };
+        if let Some(r) = old {
+            r.stop();
+        }
+        self.start_input(slot, &spec, None);
+        Ok(())
+    }
+
+    fn transport(&self, slot: usize, action: player::Action, position_ms: Option<u64>) -> Result<()> {
+        use player::Action as A;
+        let (pipeline, p) = {
+            let c = self.core.lock().unwrap();
+            let i = c.si(slot)?;
+            let p = c.slots[i].info.player.clone().ok_or_else(|| anyhow!("input {slot} plays no clip"))?;
+            (c.slots[i].runner.as_ref().map(|r| r.pipeline.clone()), p)
+        };
+
+        let set = |playing: bool, ended: bool| {
+            let mut c = self.core.lock().unwrap();
+            if let Ok(i) = c.si(slot) {
+                if let Some(pl) = c.slots[i].info.player.as_mut() {
+                    pl.playing = playing;
+                    pl.ended = ended;
+                }
+            }
+        };
+        let action = match action {
+            A::Item => bail!("item: use the transport command with an index"),
+            A::Toggle if p.playing => A::Pause,
+            A::Toggle => A::Play,
+            a => a,
+        };
+        match action {
+            A::Next | A::Prev => {
+                let n = player::step(&p, action == A::Next).ok_or_else(|| anyhow!("no {} item", if action == A::Next { "next" } else { "previous" }))?;
+                return self.start_item(slot, n, p.playing);
+            }
+            _ => {}
+        }
+        let pl = pipeline.ok_or_else(|| anyhow!("input {slot} is not running"))?;
+        match action {
+            A::Play => {
+                if p.ended {
+                    seek_media(&pl, p.start_ms(), true);
+                } else {
+                    pl.set_state(gst::State::Playing)?;
+                }
+                set(true, false);
+            }
+            A::Pause => {
+                pl.set_state(gst::State::Paused)?;
+                set(false, p.ended);
+            }
+            A::Cue => {
+                seek_media(&pl, p.start_ms(), false);
+                set(false, false);
+            }
+            A::Restart => {
+                seek_media(&pl, p.start_ms(), true);
+                set(true, false);
+            }
+            A::Seek => {
+                let ms = position_ms.ok_or_else(|| anyhow!("seek needs positionMs"))?;
+                seek_media(&pl, ms, p.playing);
+                set(p.playing, false);
+            }
+            A::Toggle | A::Next | A::Prev | A::Item => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Every 50 ms: clips that play when their input goes on air; four times
+    /// a second: positions, and the out point.
+    fn watch_players(&self) {
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let mut last_program: Option<usize> = None;
+            let mut tick = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                tick += 1;
+                let Some(m) = me.upgrade() else { return };
+                let program = m.core.lock().unwrap().program;
+                if program != last_program {
+                    let auto = |slot: Option<usize>| {
+                        let c = m.core.lock().unwrap();
+                        slot.and_then(|n| c.si(n).ok().and_then(|i| c.slots[i].info.player.as_ref().map(|p| (n, p.play_on_program))))
+                    };
+                    if let Some((n, true)) = auto(last_program) {
+                        let _ = m.transport(n, player::Action::Cue, None);
+                    }
+                    if let Some((n, true)) = auto(program) {
+                        let _ = m.transport(n, player::Action::Restart, None);
+                    }
+                    last_program = program;
+                    m.notify();
+                }
+                if tick % 5 != 0 {
+                    continue;
+                }
+                let running: Vec<(usize, u64, gst::Pipeline)> = {
+                    let c = m.core.lock().unwrap();
+                    c.slots
+                        .iter()
+                        .filter(|s| s.info.player.is_some())
+                        .filter_map(|s| s.runner.as_ref().map(|r| (s.info.slot, s.epoch, r.pipeline.clone())))
+                        .collect()
+                };
+                let mut any_playing = false;
+                for (slot, epoch, pl) in running {
+                    let pos = pl.query_position::<gst::ClockTime>().map(|t| t.mseconds());
+                    let dur = pl.query_duration::<gst::ClockTime>().map(|t| t.mseconds());
+                    let past_out = {
+                        let mut c = m.core.lock().unwrap();
+                        let Ok(i) = c.si(slot) else { continue };
+                        let Some(p) = c.slots[i].info.player.as_mut() else { continue };
+                        if let Some(v) = pos {
+                            p.position_ms = v;
+                        }
+                        if dur.is_some() {
+                            p.duration_ms = dur;
+                        }
+                        any_playing |= p.playing;
+                        p.playing && pos.is_some_and(|v| p.past_out(v))
+                    };
+                    if past_out {
+                        if let EosAction::Seek(ms) = m.player_end(slot, epoch) {
+                            seek_media(&pl, ms, true);
+                        }
+                    }
+                }
+                if any_playing {
+                    m.notify();
+                }
+            }
+        });
     }
 
     // ── fail-safe, multiview timer ──────────────────────────────────────

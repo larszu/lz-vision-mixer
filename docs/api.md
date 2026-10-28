@@ -293,10 +293,10 @@ Feedback goes to every target in `state.osc.targets` (`{ cmd: 'setOscTargets'; t
 | `decklink:<n>` | DeckLink input `n` (0-based device number), mode auto-detected |
 | `ndi:<source name>` | NDI source (needs the NDI runtime and the GStreamer NDI plugin) |
 | `srt://host:port?mode=listener` (or `caller`) · `rtmp://…` · `rtsp://…` · `rtsps://…` · `udp://…` (MPEG-TS) · `http(s)://…` (also HLS `.m3u8` and DASH `.mpd`) | Network stream; retried every 3 s when it drops |
-| `file:/path/to/clip.mp4` | Video file, loops |
+| `file:/path/to/clip.mp4` | Video file with a player (see "Media player"); a single clip loops |
 | `image:/path/to/still.png` | Still image |
 | `still:<name>` | Still from the stills store (`state.stills`); the spec keeps the name, so shows stay portable |
-| `clip:<name>` | Clip from the clips store (`state.clips`), loops |
+| `clip:<name>` | Clip from the clips store (`state.clips`); with a player like `file:` |
 | `st2110:<sdp file>` | Reserved; needs the Intel Media Transport Library plugin (not yet wired) |
 
 ## Output specs
@@ -318,6 +318,27 @@ Feedback goes to every target in `state.osc.targets` (`{ cmd: 'setOscTargets'; t
 | `audio:<AudioDevice.id>` | Programme audio to an audio interface, headphones or a virtual device (BlackHole, Dante Virtual Soundcard) — e.g. into the intercom's Program channel or for monitoring |
 
 Every output gets its own branch of the programme audio (an inter-audio channel hands each sample to one reader only; outputs sharing one would each lose part of the sound).
+
+## Media player
+
+Every `file:` / `clip:` input has `Slot.player`:
+
+```ts
+interface Player {
+  items: string[]          // playlist: clip:<name> / file:<path>
+  index: number            // current item
+  loopClip: boolean        // repeat the current clip between in and out (default for a single clip)
+  loopList: boolean        // after the last item, the first
+  inMs: number | null; outMs: number | null
+  playOnProgram: boolean   // play when the input goes on air, pause and cue when it leaves
+  endCutTo: number | null  // at the very end (no loop, no next), cut to this input — only while on programme
+  playing: boolean; positionMs: number; durationMs: number | null; ended: boolean   // live
+}
+| { cmd: 'transport'; slot: number; action: 'play'|'pause'|'toggle'|'cue'|'restart'|'next'|'prev'|'seek'|'item'; positionMs?: number; index?: number }
+| { cmd: 'setPlayer'; slot: number; items?: string[]; loopClip?: boolean; loopList?: boolean; inMs?: number|null; outMs?: number|null; playOnProgram?: boolean; endCutTo?: number|null }
+```
+
+`cue` stands on the in point, paused; `restart` plays from there; `item` starts `items[index]`. New `items` cue the first clip. A paused or ended clip holds its last frame on the input. Positions update four times a second. GET `/api/player/<n>/<action>`, OSC `/lzvm/player/<n>/play|pause|toggle|cue|restart|next|prev`. The playlist and settings are kept; after a restart a playlist comes back cued, a single looping clip plays.
 
 ## Multiview layout (1280×720)
 

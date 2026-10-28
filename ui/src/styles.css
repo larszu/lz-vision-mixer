@@ -839,6 +839,25 @@
   .still-name { font-size: var(--fs-meta); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .still-actions { display: flex; gap: var(--space-1); align-items: center; select { width: 100%; } .field { flex: 1; min-width: 0; } }
 
+  .player-bar { display: grid; gap: var(--space-1); min-width: 0; }
+  .input-card > * { min-width: 0; }
+  .player-progress {
+    position: relative; height: 8px; padding: 0; border: 0; border-radius: var(--radius-full); background: var(--control); cursor: pointer; overflow: hidden;
+    i { position: absolute; inset: 0 auto 0 0; background: var(--text-muted); border-radius: inherit; }
+    i.playing { background: var(--accent); }
+  }
+  .player-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+  .player-time { flex-basis: 100%; font-size: var(--fs-meta); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; small { opacity: .8; } }
+  .player-progress { width: 100%; }
+  .player-card { display: grid; gap: var(--space-2); padding: var(--space-3); margin-bottom: var(--space-3); background: var(--surface-2); border-radius: var(--radius-m); }
+  .player-title { margin: 0; font-size: 1rem; display: flex; gap: var(--space-2); align-items: baseline; }
+  .playlist { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px;
+    li { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-s); }
+    li.current { box-shadow: inset 3px 0 0 var(--accent); background: var(--accent-soft); }
+  }
+  .playlist-name { flex: 1; min-width: 0; text-align: start; padding: var(--space-1) var(--space-2); background: none; border: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; &:disabled { cursor: default; } }
+  .player-switches { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+
   @media (forced-colors: active) {
     .mv-box.tally-program, .mv-box.tally-preview, .input-card.tally-program, .input-card.tally-preview { border-color: Highlight; }
     .switch-track { border: 1px solid ButtonText; }

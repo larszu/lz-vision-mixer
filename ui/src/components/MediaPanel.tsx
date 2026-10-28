@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { send } from '../client'
 import { t } from '../i18n'
 import type { MediaFile, State } from '../types'
+import { PlayerSettings } from './PlayerSettings'
 import { Icon, Panel } from './ui'
 
 /** Puts a store file on an input: an existing one or a new one. */
@@ -94,6 +95,8 @@ export function MediaPanel({ state }: { state: State }) {
           ))}
         </ul>
       )}
+
+      <PlayerSettings state={state} />
 
       <h3 className="section-title">
         {t('Clips')} <span className="meta">({state.clips.length})</span>

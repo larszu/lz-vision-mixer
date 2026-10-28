@@ -238,3 +238,19 @@ describe('production helpers', () => {
     expect(keyOutputSpec({ what: 'fill', color: '', target: 'decklink', arg: 'one' })).toBeNull()
   })
 })
+
+import { fmtTime, itemName } from '../src/helpers'
+
+describe('player helpers', () => {
+  it('formats clip time', () => {
+    expect(fmtTime(0)).toBe('0:00')
+    expect(fmtTime(75_900)).toBe('1:15')
+    expect(fmtTime(3_725_000)).toBe('1:02:05')
+    expect(fmtTime(null)).toBe('–:––')
+  })
+  it('names playlist items', () => {
+    expect(itemName('clip:intro.mp4')).toBe('intro.mp4')
+    expect(itemName('file:/Users/x/clips/outro.mov')).toBe('outro.mov')
+    expect(itemName('file:C:\\clips\\a.mp4')).toBe('a.mp4')
+  })
+})

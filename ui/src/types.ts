@@ -20,7 +20,26 @@ export interface Slot {
   status: 'empty' | 'starting' | 'running' | 'error'
   error: string | null
   audio: { volume: number; muted: boolean; afv: boolean; delayMs: number }
+  player?: Player | null
 }
+
+/** Transport and playlist of a clip input. */
+export interface Player {
+  items: string[]
+  index: number
+  loopClip: boolean
+  loopList: boolean
+  inMs: number | null
+  outMs: number | null
+  playOnProgram: boolean
+  endCutTo: number | null
+  playing: boolean
+  positionMs: number
+  durationMs: number | null
+  ended: boolean
+}
+
+export type TransportAction = 'play' | 'pause' | 'toggle' | 'cue' | 'restart' | 'next' | 'prev' | 'seek' | 'item'
 
 export interface Rect {
   x: number
@@ -369,6 +388,18 @@ export type Command =
   | { cmd: 'timer'; action?: 'start' | 'stop' | 'reset' | 'toggle'; countdownMs?: number | null }
   | { cmd: 'setFailsafe'; slot: number | null }
   | { cmd: 'setTally'; targets: string[] }
+  | { cmd: 'transport'; slot: number; action: TransportAction; positionMs?: number; index?: number }
+  | {
+      cmd: 'setPlayer'
+      slot: number
+      items?: string[]
+      loopClip?: boolean
+      loopList?: boolean
+      inMs?: number | null
+      outMs?: number | null
+      playOnProgram?: boolean
+      endCutTo?: number | null
+    }
 
 export type ServerMessage =
   | { type: 'state'; state: State }

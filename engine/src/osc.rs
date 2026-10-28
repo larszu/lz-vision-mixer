@@ -112,6 +112,19 @@ pub fn parse(addr: &str, args: &[OscType]) -> Option<Action> {
             };
             cmd(Command::Timer { action: Some(action), countdown_ms: None })
         }
+        ["player", n, action] => {
+            let action = match *action {
+                "play" => crate::player::Action::Play,
+                "pause" => crate::player::Action::Pause,
+                "toggle" => crate::player::Action::Toggle,
+                "cue" => crate::player::Action::Cue,
+                "restart" => crate::player::Action::Restart,
+                "next" => crate::player::Action::Next,
+                "prev" => crate::player::Action::Prev,
+                _ => return None,
+            };
+            cmd(Command::Transport { slot: n.parse().ok()?, action, position_ms: None, index: None })
+        }
         ["show", "load"] => cmd(Command::LoadShow { name: args.first().and_then(text)? }),
         ["caption"] => Some(Action::Caption {
             text: args.first().and_then(text)?,
@@ -304,6 +317,10 @@ mod tests {
         );
         assert!(matches!(parse("/lzvm/timer/toggle", &[]), Some(Action::Cmd(Command::Timer { .. }))));
         assert_eq!(parse("/lzvm/timer/explode", &[]), None);
+        assert_eq!(
+            parse("/lzvm/player/4/toggle", &[]),
+            Some(Action::Cmd(Command::Transport { slot: 4, action: crate::player::Action::Toggle, position_ms: None, index: None }))
+        );
     }
 
     fn p(addr: &str, args: Vec<OscType>) -> Option<Action> {

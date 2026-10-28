@@ -11,6 +11,7 @@ mod mixer;
 mod osc;
 mod perf;
 mod picker;
+mod player;
 mod production;
 mod runner;
 mod server;

@@ -353,3 +353,19 @@ export function keyOutputSpec(o: { what: 'programme' | 'multiview' | KeySignalKi
   const signal = o.what === 'chroma' ? `chroma:${o.color.replace('#', '').toLowerCase()}` : o.what
   return `key:${signal}:${target}`
 }
+
+/** Clip time as m:ss (h:mm:ss from an hour). */
+export function fmtTime(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return '–:––'
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor(s / 60) % 60
+  const ss = String(s % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`
+}
+
+/** Display name of a playlist item: the clip name or the file name. */
+export function itemName(spec: string): string {
+  if (spec.startsWith('clip:')) return spec.slice(5)
+  return spec.replace(/^file:/, '').split(/[\\/]/).pop() ?? spec
+}

@@ -46,6 +46,7 @@ export const OSC_RECEIVE: OscEntry[] = [
   { address: '/lzvm/still/capture [i:input | s:program]', hint: 'Still into the store' },
   { address: '/lzvm/timer/start · /stop · /reset · /toggle', hint: 'Multiview timer' },
   { address: '/lzvm/show/load s:name', hint: 'Load a show' },
+  { address: '/lzvm/player/<n>/play · /pause · /toggle · /cue · /next · /prev', hint: 'Clip player of an input' },
   { address: '/lzvm/caption s:text [i:layer]', hint: 'Text for the captions graphic' },
   { address: '/lzvm/cmd s:json', hint: 'Any API command' },
 ]

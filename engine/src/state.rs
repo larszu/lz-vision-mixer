@@ -42,6 +42,8 @@ pub struct Slot {
     pub status: SlotStatus,
     pub error: Option<String>,
     pub audio: SlotAudio,
+    /// Transport and playlist of a clip input.
+    pub player: Option<crate::player::Player>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +473,23 @@ pub enum Command {
         slot: Option<Option<usize>>,
     },
     SetTally { targets: Vec<String> },
+    #[serde(rename_all = "camelCase")]
+    Transport { slot: usize, action: crate::player::Action, position_ms: Option<u64>, index: Option<usize> },
+    /// Player settings; `items` replaces the playlist and cues its first clip.
+    #[serde(rename_all = "camelCase")]
+    SetPlayer {
+        slot: usize,
+        items: Option<Vec<String>>,
+        loop_clip: Option<bool>,
+        loop_list: Option<bool>,
+        #[serde(default, deserialize_with = "double_option_u64", skip_serializing_if = "Option::is_none")]
+        in_ms: Option<Option<u64>>,
+        #[serde(default, deserialize_with = "double_option_u64", skip_serializing_if = "Option::is_none")]
+        out_ms: Option<Option<u64>>,
+        play_on_program: Option<bool>,
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+        end_cut_to: Option<Option<usize>>,
+    },
 }
 
 fn double_option_u64<'de, D>(d: D) -> Result<Option<Option<u64>>, D::Error>
