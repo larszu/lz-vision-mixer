@@ -75,3 +75,30 @@ describe('frame helpers', () => {
     expect(paintRate(120)).toBe(60)
   })
 })
+
+import { displayUrl } from '../src/main/protocol'
+
+describe('screen outputs', () => {
+  it('parses the list and drops odd names', () => {
+    expect(parseEngineMessage(JSON.stringify({ type: 'displays', names: ['hdmi1', 'bad name', 3, 'key_2'] }))).toEqual({
+      ok: true,
+      msg: { type: 'displays', names: ['hdmi1', 'key_2'] },
+    })
+  })
+  it('builds the page URL from the engine socket', () => {
+    expect(displayUrl('ws://127.0.0.1:4195/renderer', 'hdmi1')).toBe('http://127.0.0.1:4195/display/hdmi1')
+    expect(displayUrl('wss://mixer.local/renderer', 'k')).toBe('https://mixer.local/display/k')
+  })
+})
+
+describe('web inputs', () => {
+  it('parses start and stop, refuses odd values', () => {
+    expect(parseEngineMessage(JSON.stringify({ type: 'web', slot: 5, url: 'https://x.org/a', port: 50123 }))).toEqual({
+      ok: true,
+      msg: { type: 'web', slot: 5, url: 'https://x.org/a', port: 50123 },
+    })
+    expect(parseEngineMessage(JSON.stringify({ type: 'webStop', slot: 5 }))).toEqual({ ok: true, msg: { type: 'webStop', slot: 5 } })
+    expect(parseEngineMessage(JSON.stringify({ type: 'web', slot: 5, url: 'file:///etc/passwd', port: 1 })).ok).toBe(false)
+    expect(parseEngineMessage(JSON.stringify({ type: 'web', slot: 0, url: 'https://x', port: 1 })).ok).toBe(false)
+  })
+})

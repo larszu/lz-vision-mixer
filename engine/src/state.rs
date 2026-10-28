@@ -42,6 +42,8 @@ pub struct Slot {
     pub status: SlotStatus,
     pub error: Option<String>,
     pub audio: SlotAudio,
+    /// Transport and playlist of a clip input.
+    pub player: Option<crate::player::Player>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,10 @@ pub enum TransitionKind {
     SlideLeft,
     SlideRight,
     Zoom,
+    /// Shaped wipe, see `Transition.wipe`.
+    Wipe,
+    /// Alpha video over everything; cuts underneath at its cut point.
+    Stinger,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,12 +69,25 @@ pub struct Transition {
     pub kind: TransitionKind,
     pub duration_ms: u64,
     pub easing: Easing,
+    #[serde(default)]
+    pub wipe: crate::wipe::Wipe,
+    #[serde(default)]
+    pub stinger: Option<Stinger>,
 }
 
 impl Default for Transition {
     fn default() -> Self {
-        Transition { kind: TransitionKind::Mix, duration_ms: 1000, easing: Easing::default() }
+        Transition { kind: TransitionKind::Mix, duration_ms: 1000, easing: Easing::default(), wipe: Default::default(), stinger: None }
     }
+}
+
+/// Stinger transition: a clip with alpha (`clip:<name>` or `file:<path>`);
+/// the programme cuts underneath at `cut_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stinger {
+    pub clip: String,
+    pub cut_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -104,6 +123,9 @@ pub struct Overlay {
     pub rect: Rect,
     pub transition: OverlayTransition,
     pub duration_ms: u64,
+    /// Chroma or luma key on this overlay's source.
+    #[serde(default)]
+    pub keyer: crate::keyer::Keyer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -165,6 +187,64 @@ pub struct State {
     pub graphics: Graphics,
     pub osc: OscState,
     pub multiview: MultiviewLayout,
+    pub snapshots: Vec<SnapshotInfo>,
+    pub macros: Vec<crate::production::Macro>,
+    /// Macro being recorded, with the number of steps so far.
+    pub recording: Option<crate::production::MacroActivity>,
+    /// Macro running now, with its current step.
+    pub running_macro: Option<crate::production::MacroActivity>,
+    pub shows: Vec<String>,
+    pub stills: Vec<crate::production::MediaFile>,
+    pub clips: Vec<crate::production::MediaFile>,
+    pub media: MediaFolders,
+    pub timer: crate::production::TimerState,
+    /// Input that goes on air by itself when the programme source fails.
+    pub failsafe: Option<usize>,
+    /// TSL UMD targets for tally and labels.
+    pub tally_targets: Vec<String>,
+    /// Screen outputs by name: /display/<name> shows them full screen.
+    pub displays: Vec<String>,
+    pub triggers: Vec<crate::triggers::Trigger>,
+    pub aux: Vec<crate::buses::AuxBus>,
+    pub replay: crate::replay::ReplayState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotInfo {
+    pub number: usize,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaFolders {
+    pub stills: String,
+    pub clips: String,
+    pub shows: String,
+}
+
+/// Where a still is captured from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", untagged)]
+pub enum StillSource {
+    Slot(usize),
+    Named(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayPoint {
+    In,
+    Out,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimerAction {
+    Start,
+    Stop,
+    Reset,
+    Toggle,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -319,7 +399,7 @@ pub struct Levels {
     pub speech: std::collections::BTreeMap<String, f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 pub enum Command {
     AddInput { spec: Option<String>, name: Option<String> },
@@ -334,17 +414,25 @@ pub enum Command {
     Cut,
     Auto,
     #[serde(rename_all = "camelCase")]
-    SetTransition { kind: Option<TransitionKind>, duration_ms: Option<u64>, easing: Option<Easing> },
+    SetTransition {
+        kind: Option<TransitionKind>,
+        duration_ms: Option<u64>,
+        easing: Option<Easing>,
+        wipe: Option<crate::wipe::Wipe>,
+        #[serde(default, deserialize_with = "double_option_stinger", skip_serializing_if = "Option::is_none")]
+        stinger: Option<Option<Stinger>>,
+    },
     Tbar { value: f64 },
     Ftb,
     #[serde(rename_all = "camelCase")]
     Overlay {
         index: usize,
-        #[serde(default, deserialize_with = "double_option")]
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
         slot: Option<Option<usize>>,
         rect: Option<Rect>,
         transition: Option<OverlayTransition>,
         duration_ms: Option<u64>,
+        keyer: Option<crate::keyer::Keyer>,
     },
     OverlayOn { index: usize, on: bool },
     #[serde(rename_all = "camelCase")]
@@ -364,7 +452,7 @@ pub enum Command {
     SetVfa {
         enabled: Option<bool>,
         rules: Option<Vec<VfaRule>>,
-        #[serde(default, deserialize_with = "double_option")]
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
         wide_slot: Option<Option<usize>>,
         threshold_db: Option<f64>,
         dominance_db: Option<f64>,
@@ -386,6 +474,94 @@ pub enum Command {
     GfxClear { layer: usize },
     GfxRescan,
     SetOscTargets { targets: Vec<String> },
+    /// Stores the current state as snapshot `number` (replaces it).
+    SaveSnapshot { number: usize, name: Option<String> },
+    /// Brings back snapshot `number`; `take` says how its programme goes on air.
+    RecallSnapshot { number: usize, take: Option<crate::production::Take> },
+    DeleteSnapshot { number: usize },
+    /// Starts recording macro `number`: every following command becomes a step.
+    RecordMacro { number: usize, name: Option<String> },
+    StopRecording,
+    /// Writes a macro (edited steps) in full.
+    SetMacro { number: usize, name: String, steps: Vec<crate::production::MacroStep> },
+    RunMacro { number: usize },
+    StopMacro,
+    DeleteMacro { number: usize },
+    /// Saves everything (inputs, mics, snapshots, macros …) as a show file.
+    SaveShow { name: String },
+    LoadShow { name: String },
+    DeleteShow { name: String },
+    /// One frame of an input ("slot": 3), "program" or "preview" into the stills store.
+    CaptureStill { source: StillSource, name: Option<String> },
+    DeleteStill { name: String },
+    /// Takes the key colour of overlay `index` from its source at (x, y), each 0..1.
+    PickKeyColor { index: usize, x: f64, y: f64 },
+    #[serde(rename_all = "camelCase")]
+    Timer {
+        action: Option<TimerAction>,
+        /// Count down from this many milliseconds; null counts up.
+        #[serde(default, deserialize_with = "double_option_u64", skip_serializing_if = "Option::is_none")]
+        countdown_ms: Option<Option<u64>>,
+    },
+    SetFailsafe {
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+        slot: Option<Option<usize>>,
+    },
+    SetTally { targets: Vec<String> },
+    SetTriggers { triggers: Vec<crate::triggers::Trigger> },
+    SetAux { index: usize, source: Option<crate::buses::AuxSource>, muted: Option<bool> },
+    /// Replay: which inputs are recorded, how many seconds, which input plays replays.
+    #[serde(rename_all = "camelCase")]
+    SetReplay {
+        cameras: Option<Vec<usize>>,
+        buffer_s: Option<u64>,
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+        slot: Option<Option<usize>>,
+        speed: Option<f64>,
+    },
+    /// Mark in or out at this moment, or clear the marks.
+    ReplayMark { point: ReplayPoint },
+    /// Play a replay: between the marks, or the last `seconds`; camera = first by default.
+    ReplayPlay { camera: Option<usize>, speed: Option<f64>, seconds: Option<f64> },
+    ReplayStop,
+    /// Remember the marked stretch (or the last `seconds`) for the highlight reel.
+    ReplayAddClip { camera: Option<usize>, seconds: Option<f64> },
+    ReplayClearClips,
+    /// Play every remembered stretch, one after the other.
+    ReplayReel { speed: Option<f64> },
+    /// Stream blanker: the aux bus shows a pause still (or black) and goes silent; off brings it back.
+    AuxBlank { index: usize, on: bool, still: Option<String> },
+    #[serde(rename_all = "camelCase")]
+    Transport { slot: usize, action: crate::player::Action, position_ms: Option<u64>, index: Option<usize> },
+    /// Player settings; `items` replaces the playlist and cues its first clip.
+    #[serde(rename_all = "camelCase")]
+    SetPlayer {
+        slot: usize,
+        items: Option<Vec<String>>,
+        loop_clip: Option<bool>,
+        loop_list: Option<bool>,
+        #[serde(default, deserialize_with = "double_option_u64", skip_serializing_if = "Option::is_none")]
+        in_ms: Option<Option<u64>>,
+        #[serde(default, deserialize_with = "double_option_u64", skip_serializing_if = "Option::is_none")]
+        out_ms: Option<Option<u64>>,
+        play_on_program: Option<bool>,
+        #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
+        end_cut_to: Option<Option<usize>>,
+    },
+}
+
+fn double_option_stinger<'de, D>(d: D) -> Result<Option<Option<Stinger>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(d)?))
+}
+
+fn double_option_u64<'de, D>(d: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(d)?))
 }
 
 /// Tells "slot": null (clear) apart from a missing "slot" (leave as is).
@@ -414,5 +590,27 @@ mod tests {
         assert!(matches!(c, Command::Overlay { slot: Some(None), .. }));
         let c: Command = serde_json::from_str(r#"{"cmd":"overlay","index":1}"#).unwrap();
         assert!(matches!(c, Command::Overlay { slot: None, .. }));
+        let c: Command = serde_json::from_str(r#"{"cmd":"captureStill","source":"program"}"#).unwrap();
+        assert!(matches!(c, Command::CaptureStill { source: StillSource::Named(_), .. }));
+        let c: Command = serde_json::from_str(r#"{"cmd":"captureStill","source":3}"#).unwrap();
+        assert!(matches!(c, Command::CaptureStill { source: StillSource::Slot(3), .. }));
+        let c: Command = serde_json::from_str(r#"{"cmd":"timer","countdownMs":null}"#).unwrap();
+        assert!(matches!(c, Command::Timer { countdown_ms: Some(None), .. }));
+    }
+
+    #[test]
+    fn recorded_commands_keep_their_meaning() {
+        // A recorded command goes out as JSON and back in when the macro runs.
+        for json in [
+            r#"{"cmd":"overlay","index":1}"#,
+            r#"{"cmd":"overlay","index":1,"slot":null}"#,
+            r#"{"cmd":"overlay","index":2,"slot":3}"#,
+            r#"{"cmd":"setFailsafe","slot":null}"#,
+            r#"{"cmd":"preview","slot":2}"#,
+        ] {
+            let c: Command = serde_json::from_str(json).unwrap();
+            let back: Command = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+            assert_eq!(back, c, "{json}");
+        }
     }
 }

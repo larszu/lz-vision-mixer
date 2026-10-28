@@ -3,7 +3,18 @@ import type { Easing } from './easing'
 
 export type { EaseFamily, EaseDirection, Easing } from './easing'
 
-export type TransitionKind = 'cut' | 'mix' | 'dip' | 'pushLeft' | 'pushRight' | 'slideLeft' | 'slideRight' | 'zoom'
+export type TransitionKind = 'cut' | 'mix' | 'dip' | 'pushLeft' | 'pushRight' | 'slideLeft' | 'slideRight' | 'zoom' | 'wipe' | 'stinger'
+
+export type WipePattern = 'right' | 'left' | 'down' | 'up' | 'barnDoor' | 'circle' | 'diamond' | 'box'
+export interface Wipe {
+  pattern: WipePattern
+  softness: number
+}
+/** Alpha clip over everything; the programme cuts underneath at cutMs. */
+export interface Stinger {
+  clip: string
+  cutMs: number
+}
 export type OverlayTransition = 'cut' | 'fade' | 'flyLeft' | 'flyRight' | 'flyTop' | 'flyBottom' | 'zoom'
 
 export interface Format {
@@ -20,7 +31,26 @@ export interface Slot {
   status: 'empty' | 'starting' | 'running' | 'error'
   error: string | null
   audio: { volume: number; muted: boolean; afv: boolean; delayMs: number }
+  player?: Player | null
 }
+
+/** Transport and playlist of a clip input. */
+export interface Player {
+  items: string[]
+  index: number
+  loopClip: boolean
+  loopList: boolean
+  inMs: number | null
+  outMs: number | null
+  playOnProgram: boolean
+  endCutTo: number | null
+  playing: boolean
+  positionMs: number
+  durationMs: number | null
+  ended: boolean
+}
+
+export type TransportAction = 'play' | 'pause' | 'toggle' | 'cue' | 'restart' | 'next' | 'prev' | 'seek' | 'item'
 
 export interface Rect {
   x: number
@@ -36,6 +66,63 @@ export interface Overlay {
   rect: Rect
   transition: OverlayTransition
   durationMs: number
+  keyer: Keyer
+}
+
+export type KeyMode = 'none' | 'chroma' | 'luma'
+
+/** Chroma or luma key on an overlay (all values 0..1 except the colour). */
+export interface Keyer {
+  mode: KeyMode
+  color: [number, number, number]
+  tolerance: number
+  softness: number
+  spill: number
+  clip: number
+  gain: number
+  invert: boolean
+}
+
+export interface MacroStep {
+  delayMs: number
+  command: Command
+}
+
+export interface Macro {
+  number: number
+  name: string
+  steps: MacroStep[]
+}
+
+export interface MacroActivity {
+  number: number
+  step: number
+}
+
+export interface MediaFile {
+  name: string
+  path: string
+  size: number
+  modified: number
+}
+
+export interface TimerState {
+  running: boolean
+  elapsedMs: number
+  countdownMs: number | null
+  text: string
+}
+
+export type Take = 'cut' | 'auto' | 'none'
+
+export type TriggerEvent = 'program' | 'programOff' | 'preview' | 'clipEnd' | 'overlayOn' | 'overlayOff' | 'fadeToBlack' | 'fadeUp' | 'timerZero'
+
+/** Runs a macro when something happens; `input` = input or overlay number, null = any. */
+export interface Trigger {
+  event: TriggerEvent
+  input: number | null
+  macro: number
+  enabled: boolean
 }
 
 export interface Output {
@@ -226,7 +313,7 @@ export interface State {
   slots: Slot[]
   program: number | null
   preview: number | null
-  transition: { kind: TransitionKind; durationMs: number; easing: Easing }
+  transition: { kind: TransitionKind; durationMs: number; easing: Easing; wipe: Wipe; stinger: Stinger | null }
   inTransition: boolean
   tbar: number
   tbarInverted?: boolean
@@ -245,6 +332,47 @@ export interface State {
   graphics: Graphics
   osc: Osc
   multiview: MultiviewLayout
+  snapshots: { number: number; name: string }[]
+  macros: Macro[]
+  recording: MacroActivity | null
+  runningMacro: MacroActivity | null
+  shows: string[]
+  stills: MediaFile[]
+  clips: MediaFile[]
+  media: { stills: string; clips: string; shows: string }
+  timer: TimerState
+  failsafe: number | null
+  tallyTargets: string[]
+  displays: string[]
+  triggers: Trigger[]
+  aux: AuxBus[]
+  replay: Replay
+}
+
+export interface Replay {
+  cameras: number[]
+  bufferS: number
+  slot: number | null
+  markIn: number | null
+  markOut: number | null
+  speed: number
+  clips: { camera: number; fromMs: number; toMs: number }[]
+  playing: boolean
+  /** Seconds in each camera's ring. */
+  bufferedS: [number, number][]
+  /** Engine clock, the marks are on it. */
+  nowMs: number
+}
+
+export type AuxSource = { kind: 'program' } | { kind: 'clean' } | { kind: 'input'; slot: number } | { kind: 'still'; name: string } | { kind: 'black' }
+
+/** A picture of its own that outputs can send instead of the programme (#src=aux1). */
+export interface AuxBus {
+  index: number
+  source: AuxSource
+  muted: boolean
+  /** Blanked: what it goes back to. */
+  resume: [AuxSource, boolean] | null
 }
 
 export interface Levels {
@@ -268,10 +396,10 @@ export type Command =
   | { cmd: 'program'; slot: number }
   | { cmd: 'cut' }
   | { cmd: 'auto' }
-  | { cmd: 'setTransition'; kind?: TransitionKind; durationMs?: number; easing?: Easing }
+  | { cmd: 'setTransition'; kind?: TransitionKind; durationMs?: number; easing?: Easing; wipe?: Wipe; stinger?: Stinger | null }
   | { cmd: 'tbar'; value: number }
   | { cmd: 'ftb' }
-  | { cmd: 'overlay'; index: number; slot?: number | null; rect?: Rect; transition?: OverlayTransition; durationMs?: number }
+  | { cmd: 'overlay'; index: number; slot?: number | null; rect?: Rect; transition?: OverlayTransition; durationMs?: number; keyer?: Keyer }
   | { cmd: 'overlayOn'; index: number; on: boolean }
   | { cmd: 'audio'; slot: number; volume?: number; muted?: boolean; afv?: boolean; delayMs?: number }
   | { cmd: 'master'; volume?: number; muted?: boolean }
@@ -292,6 +420,46 @@ export type Command =
   | { cmd: 'gfxClear'; layer: number }
   | { cmd: 'gfxRescan' }
   | { cmd: 'setOscTargets'; targets: string[] }
+  | { cmd: 'saveSnapshot'; number: number; name?: string }
+  | { cmd: 'recallSnapshot'; number: number; take?: Take }
+  | { cmd: 'deleteSnapshot'; number: number }
+  | { cmd: 'recordMacro'; number: number; name?: string }
+  | { cmd: 'stopRecording' }
+  | { cmd: 'setMacro'; number: number; name: string; steps: MacroStep[] }
+  | { cmd: 'runMacro'; number: number }
+  | { cmd: 'stopMacro' }
+  | { cmd: 'deleteMacro'; number: number }
+  | { cmd: 'saveShow'; name: string }
+  | { cmd: 'loadShow'; name: string }
+  | { cmd: 'deleteShow'; name: string }
+  | { cmd: 'captureStill'; source: number | 'program' | 'preview'; name?: string }
+  | { cmd: 'deleteStill'; name: string }
+  | { cmd: 'pickKeyColor'; index: number; x: number; y: number }
+  | { cmd: 'timer'; action?: 'start' | 'stop' | 'reset' | 'toggle'; countdownMs?: number | null }
+  | { cmd: 'setFailsafe'; slot: number | null }
+  | { cmd: 'setTally'; targets: string[] }
+  | { cmd: 'setTriggers'; triggers: Trigger[] }
+  | { cmd: 'setAux'; index: number; source?: AuxSource; muted?: boolean }
+  | { cmd: 'setReplay'; cameras?: number[]; bufferS?: number; slot?: number | null; speed?: number }
+  | { cmd: 'replayMark'; point: 'in' | 'out' | 'clear' }
+  | { cmd: 'replayPlay'; camera?: number; speed?: number; seconds?: number }
+  | { cmd: 'replayStop' }
+  | { cmd: 'replayAddClip'; camera?: number; seconds?: number }
+  | { cmd: 'replayClearClips' }
+  | { cmd: 'replayReel'; speed?: number }
+  | { cmd: 'auxBlank'; index: number; on: boolean; still?: string }
+  | { cmd: 'transport'; slot: number; action: TransportAction; positionMs?: number; index?: number }
+  | {
+      cmd: 'setPlayer'
+      slot: number
+      items?: string[]
+      loopClip?: boolean
+      loopList?: boolean
+      inMs?: number | null
+      outMs?: number | null
+      playOnProgram?: boolean
+      endCutTo?: number | null
+    }
 
 export type ServerMessage =
   | { type: 'state'; state: State }
@@ -299,5 +467,6 @@ export type ServerMessage =
   | { type: 'perf'; perf: Perf }
   | { type: 'error'; message: string }
 
-export const TRANSITION_KINDS: TransitionKind[] = ['cut', 'mix', 'dip', 'pushLeft', 'pushRight', 'slideLeft', 'slideRight', 'zoom']
+export const TRANSITION_KINDS: TransitionKind[] = ['cut', 'mix', 'dip', 'pushLeft', 'pushRight', 'slideLeft', 'slideRight', 'zoom', 'wipe', 'stinger']
+export const WIPE_PATTERNS: WipePattern[] = ['right', 'left', 'down', 'up', 'barnDoor', 'circle', 'diamond', 'box']
 export const OVERLAY_TRANSITIONS: OverlayTransition[] = ['cut', 'fade', 'flyLeft', 'flyRight', 'flyTop', 'flyBottom', 'zoom']

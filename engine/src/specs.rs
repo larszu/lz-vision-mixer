@@ -17,7 +17,7 @@ pub const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,rate=48000,channels=2,lay
 pub const VIDEO_FORMAT: &str = "I420";
 
 /// Quotes a value for a launch line.
-fn q(s: &str) -> String {
+pub fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -169,6 +169,24 @@ pub fn input(spec: &str, f: &Format, slot: usize, has: impl Fn(&str) -> bool) ->
                 "WebRTC".into(),
             )
         }
+        "web" => {
+            // A web page, rendered by the graphics app and streamed back as raw BGRA over TCP.
+            if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+                bail!("web:<http(s) URL>");
+            }
+            // Pages paint only when they change: no clock sync, the newest picture counts
+            // (stamped at the frame rate, slow pages would otherwise be dropped as late).
+            let v = v.replace("async=false", "async=false sync=false");
+            plan(
+                format!(
+                    "tcpserversrc name=websrc host=127.0.0.1 port=0 ! rawvideoparse format=bgra width={} height={} framerate={}/{} ! {v} {}",
+                    f.width, f.height, f.fps_n, f.fps_d, silence(slot)
+                ),
+                false,
+                true,
+                rest.split("//").nth(1).unwrap_or(rest).split(['/', '?']).next().unwrap_or(rest).to_string(),
+            )
+        }
         "folder" => {
             // Newest still image in a folder; the mixer reloads when a newer one arrives.
             let Some(img) = newest_image(std::path::Path::new(rest)) else {
@@ -192,6 +210,18 @@ pub fn input(spec: &str, f: &Format, slot: usize, has: impl Fn(&str) -> bool) ->
                 false,
                 true,
                 spec.split("//").nth(1).unwrap_or(spec).split(['/', '?']).next().unwrap_or(spec).to_string(),
+            )
+        }
+        "replay" => {
+            // Fed by the mixer from a replay ring (appsrc); it holds its last frame at the end.
+            plan(
+                format!(
+                    "appsrc name=rsrc format=time is-live=false caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! decodebin ! {v} {}",
+                    silence(slot)
+                ),
+                false,
+                false,
+                "Replay".into(),
             )
         }
         "st2110" => bail!(
@@ -227,13 +257,18 @@ fn video_in(f: &Format, channel: &str) -> String {
     format!("intervideosrc channel={channel} ! {} ! queue", f.caps(VIDEO_FORMAT))
 }
 
-fn audio_in() -> String {
-    format!("interaudiosrc channel=pgma {INTER_AUDIO} ! {AUDIO_CAPS} ! queue")
+/// Head of an output's audio chain reading an inter-audio channel.
+pub fn audio_chain(channel: &str) -> String {
+    format!("interaudiosrc channel={channel} {INTER_AUDIO} ! {AUDIO_CAPS} ! queue")
 }
 
 /// First available element of a list, with its settings for a given bitrate.
 fn h264(has: &impl Fn(&str) -> bool, kbps: u32, f: &Format) -> Result<String> {
-    let gop = (f.fps * 2.0).round() as u32;
+    h264_gop(has, kbps, (f.fps * 2.0).round() as u32)
+}
+
+/// H.264 encoder with a keyframe every `gop` frames (replay wants short GOPs).
+pub fn h264_gop(has: &impl Fn(&str) -> bool, kbps: u32, gop: u32) -> Result<String> {
     if has("vtenc_h264_hw") {
         return Ok(format!(
             "vtenc_h264_hw realtime=true allow-frame-reordering=false bitrate={kbps} max-keyframe-interval={gop}"
@@ -262,6 +297,45 @@ fn aac(has: &impl Fn(&str) -> bool) -> Result<String> {
     bail!("no AAC encoder available")
 }
 
+/// One MP4 recording (H.264/AAC) of a video and an audio inter channel; the
+/// muxer is named `m<tag>`. The index is refreshed every 5 s like `record:`.
+fn mp4_branch(path: &str, video: &str, audio: &str, tag: &str, f: &Format, has: &impl Fn(&str) -> bool) -> Result<String> {
+    Ok(format!(
+        "mp4mux name=m{tag} reserved-max-duration=43200000000000 reserved-moov-update-period=5000000000 ! filesink location={} \
+         intervideosrc channel={video} ! {} ! queue ! videoconvert ! {} ! h264parse ! queue ! m{tag}. \
+         interaudiosrc channel={audio} {INTER_AUDIO} ! {AUDIO_CAPS} ! queue ! audioconvert ! {} ! aacparse ! queue ! m{tag}. ",
+        q(path),
+        f.caps(VIDEO_FORMAT),
+        h264(has, 20000, f)?,
+        aac(has)?
+    ))
+}
+
+/// ISO recording into `folder`: one file per input and one of the programme,
+/// all in one pipeline so they start and stop together. Names:
+/// `iso-<stamp>-<nn>-<input name>.mp4` and `iso-<stamp>-PGM.mp4`.
+pub fn iso(folder: &str, inputs: &[(usize, String)], f: &Format, has: impl Fn(&str) -> bool, pgm_audio: &str, stamp: u64) -> Result<OutputPlan> {
+    if folder.trim().is_empty() {
+        bail!("iso:<folder>");
+    }
+    let dir = std::path::Path::new(folder.trim());
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("cannot create {}: {e}", dir.display()))?;
+    if inputs.is_empty() {
+        bail!("no input has a source to record");
+    }
+    let clean = |s: &str| -> String {
+        s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect::<String>()
+    };
+    let mut launch = String::new();
+    for (n, name) in inputs {
+        let path = dir.join(format!("iso-{stamp}-{n:02}-{}.mp4", clean(name)));
+        launch.push_str(&mp4_branch(&path.to_string_lossy(), &format!("in{n}"), &format!("aiso{n}"), &n.to_string(), f, &has)?);
+    }
+    let path = dir.join(format!("iso-{stamp}-PGM.mp4"));
+    launch.push_str(&mp4_branch(&path.to_string_lossy(), "pgm", pgm_audio, "pgm", f, &has)?);
+    Ok(OutputPlan { launch, needs_eos: true })
+}
+
 pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
     ["vtenc_h264_hw", "nvh264enc", "qsvh264enc", "x264enc", "vtenc_prores", "avenc_prores_ks", "avenc_aac", "fdkaacenc", "voaacenc"]
         .into_iter()
@@ -270,7 +344,9 @@ pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
-pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<OutputPlan> {
+/// `audio` is the head of the audio chain (see `audio_chain`), `video` the
+/// inter-video channel of the picture (programme, clean feed or an aux bus).
+pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool, audio: &str, video: &str) -> Result<OutputPlan> {
     let (kind, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let plan = |launch: String, needs_eos| Ok(OutputPlan { launch, needs_eos });
     match kind {
@@ -281,7 +357,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
             let n: u32 = rest.parse().map_err(|_| anyhow::anyhow!("{kind}:<device number>"))?;
             let mode = f.decklink_mode();
             let video = if kind == "decklink" {
-                video_in(f, "pgm")
+                video_in(f, video)
             } else {
                 // The multiview runs at 1280×720/25; scale it up to the output mode.
                 format!(
@@ -292,7 +368,7 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
             plan(
                 format!(
                     "{video} ! videoconvert ! decklinkvideosink device-number={n} mode={mode} {} ! audioconvert ! decklinkaudiosink device-number={n}",
-                    audio_in()
+                    audio.to_string()
                 ),
                 false,
             )
@@ -306,8 +382,8 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                 format!(
                     "ndisinkcombiner name=c ! ndisink ndi-name={} {} ! videoconvert ! video/x-raw,format=UYVY ! c.video {} ! audioconvert ! c.audio",
                     q(name),
-                    video_in(f, "pgm"),
-                    audio_in()
+                    video_in(f, video),
+                    audio.to_string()
                 ),
                 false,
             )
@@ -320,9 +396,9 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                 format!(
                     "mpegtsmux name=m alignment=7 ! srtsink uri={} wait-for-connection=false {} ! videoconvert ! {} ! h264parse config-interval=-1 ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                     q(spec),
-                    video_in(f, "pgm"),
+                    video_in(f, video),
                     h264(&has, 6000, f)?,
-                    audio_in(),
+                    audio.to_string(),
                     aac(&has)?
                 ),
                 false,
@@ -332,9 +408,9 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
             format!(
                 "flvmux name=m streamable=true ! rtmp2sink location={} {} ! videoconvert ! {} ! h264parse ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                 q(spec),
-                video_in(f, "pgm"),
+                video_in(f, video),
                 h264(&has, 6000, f)?,
-                audio_in(),
+                audio.to_string(),
                 aac(&has)?
             ),
             false,
@@ -356,8 +432,8 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                     format!(
                         "qtmux name=m ! filesink location={} {} ! {prores} ! queue ! m. {} ! audioconvert ! audio/x-raw,format=S24LE ! queue ! m.",
                         q(rest),
-                        video_in(f, "pgm"),
-                        audio_in()
+                        video_in(f, video),
+                        audio.to_string()
                     ),
                     true,
                 )
@@ -369,20 +445,132 @@ pub fn output(spec: &str, f: &Format, has: impl Fn(&str) -> bool) -> Result<Outp
                     format!(
                         "mp4mux name=m reserved-max-duration=43200000000000 reserved-moov-update-period=5000000000 ! filesink location={} {} ! videoconvert ! {} ! h264parse ! queue ! m. {} ! audioconvert ! {} ! aacparse ! queue ! m.",
                         q(rest),
-                        video_in(f, "pgm"),
+                        video_in(f, video),
                         h264(&has, 20000, f)?,
-                        audio_in(),
+                        audio.to_string(),
                         aac(&has)?
                     ),
                     true,
                 )
             }
         }
+        "display" | "display-mv" => {
+            display_check(rest)?;
+            let video = if kind == "display" {
+                video_in(f, video)
+            } else {
+                format!("intervideosrc channel=mv ! video/x-raw,format={VIDEO_FORMAT},width=1280,height=720,framerate=25/1 ! queue")
+            };
+            plan(format!("{video} ! {}", display_tail()), false)
+        }
+        "decklink-key" => {
+            // Fill on the first connector, key on the second: the card's own external keyer.
+            if !has("decklinkvideosink") {
+                bail!("DeckLink support is not available (GStreamer decklink plugin missing)");
+            }
+            let n: u32 = rest.parse().map_err(|_| anyhow::anyhow!("decklink-key:<device number>"))?;
+            plan(
+                format!(
+                    "{} ! videoconvert ! video/x-raw,format=BGRA ! decklinkvideosink device-number={n} mode={} keyer-mode=external keyer-level=255",
+                    key_in(f),
+                    f.decklink_mode()
+                ),
+                false,
+            )
+        }
+        "ndi-alpha" => {
+            if !has("ndisink") {
+                bail!("NDI is not available: install the NDI runtime from ndi.video");
+            }
+            let name = if rest.is_empty() { "LZ Vision Mixer Key" } else { rest };
+            plan(format!("{} ! videoconvert ! video/x-raw,format=BGRA ! ndisink ndi-name={}", key_in(f), q(name)), false)
+        }
+        "key" => {
+            let (_, target) = split_key_spec(rest)?;
+            let head = format!("{} ! lzkeyout name=ko ! videoconvert", key_in(f));
+            let (tkind, trest) = target.split_once(':').unwrap_or((target, ""));
+            let tail = match tkind {
+                "decklink" => {
+                    if !has("decklinkvideosink") {
+                        bail!("DeckLink support is not available (GStreamer decklink plugin missing)");
+                    }
+                    let n: u32 = trest.parse().map_err(|_| anyhow::anyhow!("key:<signal>:decklink:<device number>"))?;
+                    format!("decklinkvideosink device-number={n} mode={}", f.decklink_mode())
+                }
+                "ndi" => {
+                    if !has("ndisink") {
+                        bail!("NDI is not available: install the NDI runtime from ndi.video");
+                    }
+                    let name = if trest.is_empty() { "LZ Vision Mixer Key" } else { trest };
+                    format!("video/x-raw,format=UYVY ! ndisink ndi-name={}", q(name))
+                }
+                "display" => {
+                    display_check(trest)?;
+                    display_tail()
+                }
+                other => bail!("unknown key output target '{other}': decklink, ndi or display"),
+            };
+            plan(format!("{head} ! {tail}"), false)
+        }
         "st2110" => bail!(
             "SMPTE ST 2110 output needs the Intel Media Transport Library GStreamer plugin; not wired up yet"
         ),
         _ => bail!("unknown output '{spec}'"),
     }
+}
+
+/// The key bus: overlays and graphics with their alpha.
+fn key_in(f: &Format) -> String {
+    format!("intervideosrc channel=key ! {} ! queue", f.caps("AYUV"))
+}
+
+/// Screen outputs end in JPEGs the engine serves as /output/<name>.mjpg.
+/// Through RGB, so black is black on a computer screen: JPEG is full range,
+/// the mixer works in studio range (16–235).
+fn display_tail() -> String {
+    "videoconvert ! video/x-raw,format=RGB ! jpegenc quality=92 ! appsink name=disp max-buffers=1 drop=true sync=false".to_string()
+}
+
+fn display_check(name: &str) -> Result<&str> {
+    let ok = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        bail!("screen output name: letters, digits, - and _ (got '{name}')");
+    }
+    Ok(name)
+}
+
+/// key:<signal>[:<arg>]:<target> — signal fill, key, luma[:lift] or
+/// chroma[:rrggbb]; the target starts at the first decklink:, ndi: or display:.
+fn split_key_spec(rest: &str) -> Result<(crate::keyer::KeySignal, &str)> {
+    let is_target = |t: &str| ["decklink:", "ndi:", "display:"].iter().any(|p| t.starts_with(p));
+    let cut = rest.match_indices(':').map(|(i, _)| i).find(|&i| is_target(&rest[i + 1..]));
+    let (signal, target) = match cut {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let sig = crate::keyer::parse_signal(signal)
+        .ok_or_else(|| anyhow::anyhow!("unknown key signal '{signal}': fill, key, luma[:lift] or chroma[:rrggbb]"))?;
+    if target.is_empty() {
+        bail!("key:<signal>:<target> needs a target (decklink:N, ndi:Name or display:Name)");
+    }
+    Ok((sig, target))
+}
+
+/// Outputs that read the key bus.
+pub fn uses_key_bus(spec: &str) -> bool {
+    ["key:", "decklink-key:", "ndi-alpha:"].iter().any(|p| spec.starts_with(p))
+}
+
+/// The signal a key: output turns the key bus into.
+pub fn key_signal(spec: &str) -> Option<crate::keyer::KeySignal> {
+    split_key_spec(spec.strip_prefix("key:")?).ok().map(|(s, _)| s)
+}
+
+/// Name of a screen output, if the spec is one.
+pub fn display_name(spec: &str) -> Option<String> {
+    let target = if let Some(rest) = spec.strip_prefix("key:") { split_key_spec(rest).ok()?.1 } else { spec };
+    let (k, n) = target.split_once(':')?;
+    matches!(k, "display" | "display-mv").then(|| n.to_string())
 }
 
 #[cfg(test)]
@@ -409,7 +597,7 @@ mod tests {
     fn missing_plugins_are_reported_not_attempted() {
         let f = Format::parse("1080p50").unwrap();
         assert!(input("decklink:0", &f, 1, none).unwrap_err().to_string().contains("DeckLink"));
-        assert!(output("ndi:x", &f, none).is_err());
+        assert!(output("ndi:x", &f, none, &audio_chain("pgma"), "pgm").is_err());
     }
 
     #[test]
@@ -420,7 +608,7 @@ mod tests {
     #[test]
     fn decklink_output_uses_the_mixer_mode() {
         let f = Format::parse("1080p59.94").unwrap();
-        let p = output("decklink:1", &f, all).unwrap();
+        let p = output("decklink:1", &f, all, &audio_chain("pgma"), "pgm").unwrap();
         assert!(p.launch.contains("device-number=1 mode=1080p5994"));
     }
 
@@ -443,6 +631,60 @@ mod tests {
         assert!(p.launch.contains("capture-screen=true") && p.launch.contains("device-index=1"));
         let p = input("whep:https://x/whep/1", &f, 2, all).unwrap();
         assert!(p.launch.contains("whep-endpoint=\"https://x/whep/1\""));
+    }
+
+    #[test]
+    fn key_outputs_parse() {
+        use crate::keyer::KeySignal;
+        let f = Format::parse("1080p50").unwrap();
+        let p = output("key:fill:decklink:1", &f, all, &audio_chain("pgma"), "pgm").unwrap();
+        assert!(p.launch.contains("channel=key") && p.launch.contains("lzkeyout") && p.launch.contains("device-number=1"));
+        assert_eq!(key_signal("key:fill:decklink:1"), Some(KeySignal::FILL));
+        assert_eq!(key_signal("key:luma:40:display:wall"), Some(KeySignal::Over { color: [0, 0, 0], lift: 40 }));
+        assert_eq!(key_signal("key:chroma:ff00ff:ndi:Key"), Some(KeySignal::Over { color: [255, 0, 255], lift: 0 }));
+        assert_eq!(display_name("key:luma:40:display:wall").as_deref(), Some("wall"));
+        assert_eq!(display_name("key:key:display:matte").as_deref(), Some("matte"));
+        assert_eq!(display_name("display:hdmi2").as_deref(), Some("hdmi2"));
+        assert_eq!(display_name("decklink:1"), None);
+        assert!(output("key:glow:display:x", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        assert!(output("key:fill", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        assert!(output("display:bad name", &f, all, &audio_chain("pgma"), "pgm").is_err());
+        let p = output("decklink-key:0", &f, all, &audio_chain("pgma"), "pgm").unwrap();
+        assert!(p.launch.contains("keyer-mode=external") && p.launch.contains("BGRA"));
+        assert!(uses_key_bus("ndi-alpha:Gfx") && !uses_key_bus("display:x"));
+        let p = output("display-mv:wall", &f, all, &audio_chain("pgma"), "pgm").unwrap();
+        assert!(p.launch.contains("channel=mv") && p.launch.contains("appsink name=disp"));
+    }
+
+    #[test]
+    fn every_output_reads_its_own_audio() {
+        let f = Format::parse("1080p50").unwrap();
+        let p = output("record:/tmp/x.mp4", &f, all, &audio_chain("pgma_o7"), "aux1").unwrap();
+        assert!(p.launch.contains("interaudiosrc channel=pgma_o7") && p.launch.contains("intervideosrc channel=aux1 "));
+    }
+
+    #[test]
+    fn iso_records_each_input_and_the_programme() {
+        let f = Format::parse("1080p50").unwrap();
+        let dir = std::env::temp_dir().join(format!("lzvm-iso-{}", std::process::id()));
+        let p = iso(dir.to_str().unwrap(), &[(1, "Cam A".into()), (3, "Gäste/Tisch".into())], &f, all, "pgma_o2", 42).unwrap();
+        assert!(p.needs_eos);
+        for want in ["channel=in1 ", "channel=aiso1 ", "channel=in3 ", "channel=aiso3 ", "channel=pgm ", "channel=pgma_o2 ", "iso-42-01-Cam_A.mp4", "iso-42-03-Gäste_Tisch.mp4", "iso-42-PGM.mp4"] {
+            assert!(p.launch.contains(want), "{want}");
+        }
+        assert!(iso(dir.to_str().unwrap(), &[], &f, all, "a", 1).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn web_pages_come_back_from_the_graphics_app() {
+        let f = Format::parse("720p50").unwrap();
+        let p = input("web:https://example.org/scores?x=1", &f, 5, all).unwrap();
+        assert!(p.launch.contains("tcpserversrc name=websrc") && p.launch.contains("width=1280") && p.launch.contains("channel=in5"));
+        assert!(p.launch.contains("channel=in5 async=false sync=false"));
+        assert_eq!(p.name, "example.org");
+        assert!(p.retry);
+        assert!(input("web:file:///etc/passwd", &f, 5, all).is_err());
     }
 
     #[test]

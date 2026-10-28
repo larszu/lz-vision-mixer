@@ -41,9 +41,28 @@ pub fn router(mixer: Shared) -> Router {
         .route("/api/gfx/{layer}/play", get(|s, Path(l): Path<usize>| shortcut(s, json!({"cmd":"gfxPlay","layer":l}))))
         .route("/api/gfx/{layer}/next", get(|s, Path(l): Path<usize>| shortcut(s, json!({"cmd":"gfxPlay","layer":l,"delta":1}))))
         .route("/api/gfx/{layer}/stop", get(|s, Path(l): Path<usize>| shortcut(s, json!({"cmd":"gfxStop","layer":l}))))
+        .route("/api/snapshot/{n}/recall", get(|s, Path(n): Path<usize>| shortcut(s, json!({"cmd":"recallSnapshot","number":n}))))
+        .route("/api/snapshot/{n}/auto", get(|s, Path(n): Path<usize>| shortcut(s, json!({"cmd":"recallSnapshot","number":n,"take":"auto"}))))
+        .route("/api/macro/{n}/run", get(|s, Path(n): Path<usize>| shortcut(s, json!({"cmd":"runMacro","number":n}))))
+        .route("/api/macro/stop", get(|s| shortcut(s, json!({"cmd":"stopMacro"}))))
+        .route("/api/still/program", get(|s| shortcut(s, json!({"cmd":"captureStill","source":"program"}))))
+        .route("/api/still/{slot}", get(|s, Path(n): Path<usize>| shortcut(s, json!({"cmd":"captureStill","source":n}))))
+        .route("/api/player/{slot}/{action}", get(|s, Path((n, a)): Path<(usize, String)>| shortcut(s, json!({"cmd":"transport","slot":n,"action":a}))))
+        .route("/api/aux/{i}/pause", get(|s, Path(i): Path<usize>| shortcut(s, json!({"cmd":"auxBlank","index":i,"on":true}))))
+        .route("/api/aux/{i}/resume", get(|s, Path(i): Path<usize>| shortcut(s, json!({"cmd":"auxBlank","index":i,"on":false}))))
+        .route("/api/replay/in", get(|s| shortcut(s, json!({"cmd":"replayMark","point":"in"}))))
+        .route("/api/replay/out", get(|s| shortcut(s, json!({"cmd":"replayMark","point":"out"}))))
+        .route("/api/replay/play", get(|s| shortcut(s, json!({"cmd":"replayPlay"}))))
+        .route("/api/replay/last/{sec}", get(|s, Path(n): Path<f64>| shortcut(s, json!({"cmd":"replayPlay","seconds":n}))))
+        .route("/api/replay/stop", get(|s| shortcut(s, json!({"cmd":"replayStop"}))))
+        .route("/api/replay/reel", get(|s| shortcut(s, json!({"cmd":"replayReel"}))))
+        .route("/api/timer/{action}", get(|s, Path(a): Path<String>| shortcut(s, json!({"cmd":"timer","action":a}))))
         .route("/api/pick", post(pick))
         .route("/renderer", get(renderer_ws))
         .route("/mjpeg/multiview", get(mjpeg))
+        .route("/output/{file}", get(output_mjpeg))
+        .route("/display/{name}", get(display_page))
+        .route("/media/stills/{name}", get(still_file))
         .fallback(static_ui)
         .with_state(mixer)
 }
@@ -168,7 +187,53 @@ async fn client(socket: WebSocket, m: Shared) {
 }
 
 async fn mjpeg(State(m): State<Shared>) -> Response {
-    let stream = WatchStream::new(m.jpeg.subscribe()).filter_map(|jpg| async move {
+    mjpeg_stream(m.jpeg.subscribe())
+}
+
+/// A screen output's pictures: /output/<name>.mjpg.
+async fn output_mjpeg(State(m): State<Shared>, Path(file): Path<String>) -> Response {
+    let Some(name) = file.strip_suffix(".mjpg") else { return StatusCode::NOT_FOUND.into_response() };
+    let rx = m.displays.lock().unwrap().get(name).map(|tx| tx.subscribe());
+    match rx {
+        Some(rx) => mjpeg_stream(rx),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Full-screen page for a screen output — open it in a browser window on
+/// the target display (also one behind a DisplayLink adapter) and press F11,
+/// or let the graphics app open it there.
+async fn display_page(Path(name): Path<String>) -> Response {
+    let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{name} · LZ Vision Mixer</title>
+<style>html,body{{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}}img{{width:100vw;height:100vh;object-fit:contain;display:block}}</style></head>
+<body><img id="v" alt=""><script>
+const v=document.getElementById('v');let t;
+function go(){{clearTimeout(t);v.src='/output/{name}.mjpg?'+Date.now();}}
+v.onerror=()=>{{t=setTimeout(go,1000)}};go();
+document.addEventListener('dblclick',()=>{{document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()}});
+</script></body></html>"#
+    );
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+async fn still_file(State(m): State<Shared>, Path(name): Path<String>) -> Response {
+    let Some(path) = m.still_path(&name) else { return StatusCode::NOT_FOUND.into_response() };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, "no-cache".to_string())], bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn mjpeg_stream(rx: tokio::sync::watch::Receiver<bytes::Bytes>) -> Response {
+    let stream = WatchStream::new(rx).filter_map(|jpg| async move {
         if jpg.is_empty() {
             return None;
         }

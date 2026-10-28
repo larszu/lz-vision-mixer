@@ -148,10 +148,10 @@ pub fn parse_capture_spec(spec: &str) -> Option<(&str, Option<&str>)> {
 }
 
 /// Programme audio (stereo) to an audio output device.
-pub fn output_pipeline(dev: &Found) -> Result<gst::Pipeline> {
+pub fn output_pipeline(dev: &Found, channel: &str) -> Result<gst::Pipeline> {
     let pipeline = gst::Pipeline::new();
     let head = gst::parse::bin_from_description(
-        &format!("interaudiosrc channel=pgma {} ! {AUDIO_CAPS} ! audioconvert ! audioresample", crate::specs::INTER_AUDIO),
+        &format!("interaudiosrc channel={channel} {} ! {AUDIO_CAPS} ! audioconvert ! audioresample", crate::specs::INTER_AUDIO),
         true,
     )?;
     let sink = dev.device.create_element(None).context("device has no sink element")?;

@@ -4,6 +4,7 @@ import { keyForSlot, tallyOf } from '../helpers'
 import { t } from '../i18n'
 import { roomShort } from '../perf'
 import type { Slot, State } from '../types'
+import { PlayerBar } from './PlayerBar'
 import { SourceDialog } from './SourceDialog'
 import { ConfirmDialog, Icon, StatusSign } from './ui'
 
@@ -89,6 +90,7 @@ export function Inputs({ state }: { state: State }) {
                     {s.status === 'error' && s.error ? s.error : (s.spec ?? '')}
                   </span>
                 </div>
+                {s.player && s.status === 'running' && <PlayerBar slot={s.slot} p={s.player} />}
                 <div className="input-actions">
                   <button
                     type="button"

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { send } from '../client'
 import { oscProblemLabel, t } from '../i18n'
-import { OSC_FEEDBACK, OSC_RECEIVE, oscTargetProblem, type OscEntry } from '../osc'
+import { OSC_FEEDBACK, OSC_RECEIVE, oscTargetProblem, tslTargetProblem, type OscEntry } from '../osc'
 import type { State } from '../types'
 import { Icon, Panel } from './ui'
 
@@ -45,6 +45,49 @@ function TargetRow({ value, index, targets }: { value: string; index: number; ta
       </button>
       {problem && <span className="field-error">{oscProblemLabel(problem)}</span>}
     </li>
+  )
+}
+
+/** TSL UMD targets: tally and input names for multiviewers, monitor walls and tally controllers. */
+function TallyTargets({ targets }: { targets: string[] }) {
+  const [draft, setDraft] = useState('')
+  const problem = draft.trim() ? tslTargetProblem(draft, targets) : null
+  return (
+    <>
+      <h3 className="section-title">{t('Tally (TSL UMD)')}</h3>
+      <p className="hint">{t('Tally and input names to multiviewers, monitor walls and tally controllers. Display number = input number.')}</p>
+      {targets.length > 0 && (
+        <ul className="osc-targets">
+          {targets.map((x) => (
+            <li key={x} className="osc-target">
+              <code>{x}</code>
+              <button type="button" className="btn btn-icon btn-ghost" aria-label={`${t('Remove')} ${x}`} title={t('Remove')} onClick={() => send({ cmd: 'setTally', targets: targets.filter((y) => y !== x) })}>
+                <Icon name="x" size={16} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className="output-add"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!draft.trim() || problem) return
+          send({ cmd: 'setTally', targets: [...targets, draft.trim()] })
+          setDraft('')
+        }}
+      >
+        <label className="field-wide">
+          <span>{t('New tally target')}</span>
+          <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="tsl5://192.168.1.30:8900" spellCheck={false} autoComplete="off" aria-invalid={!!problem} />
+        </label>
+        <button type="submit" className="btn btn-primary" disabled={!draft.trim() || !!problem}>
+          {t('Add')}
+        </button>
+      </form>
+      {problem === 'format' && <p className="field-error">{t('Use tsl5://host:port[/screen] or tsl31://host:port[+offset]')}</p>}
+      {problem === 'duplicate' && <p className="field-error">{t('This target is already in the list')}</p>}
+    </>
   )
 }
 
@@ -126,6 +169,8 @@ export function SettingsPanel({ state }: { state: State }) {
         </button>
       </form>
       {showProblem && <p className="field-error">{oscProblemLabel(problem)}</p>}
+
+      <TallyTargets targets={state.tallyTargets} />
 
       <details className="osc-cheat">
         <summary>

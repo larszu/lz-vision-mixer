@@ -242,6 +242,7 @@ export const OUTPUT_PRESETS: SpecPreset[] = [
   { label: 'SRT listener', spec: 'srt://0.0.0.0:9100?mode=listener', need: 'srt' },
   { label: 'RTMP stream', spec: 'rtmp://a.rtmp.youtube.com/live2/', need: 'encoder', partial: true },
   { label: 'Recording', spec: 'record:/tmp/lz-vision-mixer.mp4', need: 'encoder' },
+  { label: 'ISO recording (every input)', spec: 'iso:/tmp/lz-vision-mixer-iso', need: 'encoder' },
 ]
 
 /** Output spec for an audio device (docs/api.md, Output specs). */
@@ -261,6 +262,7 @@ export function specNeed(spec: string): Need | undefined {
   if (s.startsWith('ndi:')) return 'ndi'
   if (s.startsWith('srt://')) return 'srt'
   if (s.startsWith('st2110:')) return 'st2110'
+  if (s.startsWith('iso:')) return 'encoder'
   if (s.startsWith('screen:')) return 'screen'
   if (s.startsWith('whep:')) return 'whep'
   return undefined
@@ -292,6 +294,7 @@ interface TallyState {
   inTransition: boolean
   tbar: number
   ftb: boolean
+  tbarInverted?: boolean
   overlays: { slot: number | null; onAir: boolean }[]
 }
 
@@ -301,10 +304,68 @@ interface TallyState {
  * shows it. That is what a camera operator needs to know.
  */
 export function tallyOf(slot: number, s: TallyState): Tally {
-  const mixing = s.inTransition || s.tbar > 0
+  const mixing = s.inTransition || (s.tbarInverted ? s.tbar < 1 : s.tbar > 0)
   if (s.program === slot) return 'program'
   if (mixing && s.preview === slot) return 'program'
   if (s.overlays.some((o) => o.onAir && o.slot === slot)) return 'program'
   if (s.preview === slot) return 'preview'
   return null
+}
+
+/* ---------- Production ---------- */
+
+/** Lowest number from 1 not in use. */
+export function firstFree(used: number[]): number {
+  let n = 1
+  while (used.includes(n)) n++
+  return n
+}
+
+/** Minutes as typed ("5", "1.5", "1,5") → milliseconds; empty or nonsense counts up (null). */
+export function parseCountdown(text: string): number | null {
+  const v = Number(text.trim().replace(',', '.'))
+  if (!text.trim() || !Number.isFinite(v) || v <= 0) return null
+  return Math.round(v * 60_000)
+}
+
+export function rgbToHex([r, g, b]: [number, number, number]): string {
+  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`
+}
+
+export function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '')
+  const n = (i: number) => parseInt(h.slice(i, i + 2), 16) || 0
+  return [n(0), n(2), n(4)]
+}
+
+export type KeySignalKind = 'fill' | 'key' | 'luma' | 'chroma'
+export type KeyTarget = 'display' | 'decklink' | 'ndi'
+
+/** Output spec for a key or screen output (docs/api.md, Output specs); null while incomplete. */
+export function keyOutputSpec(o: { what: 'programme' | 'multiview' | KeySignalKind; color: string; target: KeyTarget; arg: string }): string | null {
+  const arg = o.arg.trim()
+  if (!arg) return null
+  if (o.target === 'display' && !/^[A-Za-z0-9_-]{1,40}$/.test(arg)) return null
+  if (o.target === 'decklink' && !/^\d+$/.test(arg)) return null
+  const target = `${o.target}:${arg}`
+  if (o.what === 'programme') return o.target === 'display' ? `display:${arg}` : o.target === 'decklink' ? `decklink:${arg}` : `ndi:${arg}`
+  if (o.what === 'multiview') return o.target === 'display' ? `display-mv:${arg}` : o.target === 'decklink' ? `decklink-mv:${arg}` : null
+  const signal = o.what === 'chroma' ? `chroma:${o.color.replace('#', '').toLowerCase()}` : o.what
+  return `key:${signal}:${target}`
+}
+
+/** Clip time as m:ss (h:mm:ss from an hour). */
+export function fmtTime(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return '–:––'
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor(s / 60) % 60
+  const ss = String(s % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`
+}
+
+/** Display name of a playlist item: the clip name or the file name. */
+export function itemName(spec: string): string {
+  if (spec.startsWith('clip:')) return spec.slice(5)
+  return spec.replace(/^file:/, '').split(/[\\/]/).pop() ?? spec
 }

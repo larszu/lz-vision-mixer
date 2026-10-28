@@ -4,10 +4,15 @@
 //! Inputs and mics are added and removed while running; each is a bin of its
 //! own in the main pipeline. Per input n: intervideosrc in<n> → tee → five pads:
 //!   programme compositor  sink_<10n>      (the on-air layer)
-//!   programme compositor  sink_<10n+1>    (overlay 1, if this slot is chosen)
-//!   programme compositor  sink_<10n+2>    (overlay 2)
-//!   multiview compositor  sink_<10n>      (tile)
+//!   graphics compositor   sink_<10n+1>    (overlay 1, keyed, if this slot is chosen)
+//!   graphics compositor   sink_<10n+2>    (overlay 2)
+//!   multiview compositor  sink_<10n>      (tile, with its label)
 //!   multiview compositor  sink_<10n+1>    (big preview, if this slot is on preview)
+//! Overlays sit in the graphics stage because only there alpha survives: a
+//! keyed overlay needs it. A valve keeps the overlay branches of every input
+//! that is not chosen shut, so their conversion and keyer cost nothing.
+//! The key bus — overlays and graphics on transparent, for fill/key outputs —
+//! is a pipeline of its own that only runs while a key output exists.
 //! and its audio into the audio mixer at sink_<n>; mic m at sink_<MIC_PAD+m>.
 //! Programme sink_1 is a black live source that keeps the compositor ticking
 //! with no inputs; multiview sink_0 is the programme; fade to black sits in
@@ -15,9 +20,12 @@
 //! relinked while on air, and a pad with alpha 0 costs the compositor nothing.
 
 use crate::easing::{ease, Easing};
+use crate::keyer;
+use crate::production::{self as prod, Folders, Macro, MacroActivity, MacroStep, Snapshot, Take, Timer};
 use crate::format::Format;
 use crate::layout::{self, Pad};
-use crate::runner::{Event, Runner};
+use crate::player::{self, Player};
+use crate::runner::{seek_media, EosAction, Event, Runner};
 use crate::devices;
 use crate::specs::{self, AUDIO_CAPS, INTER_AUDIO, VIDEO_FORMAT};
 use crate::vfa::Vfa;
@@ -40,8 +48,21 @@ pub const MV_H: i32 = 720;
 const MV_FPS: i32 = 25;
 const Z_PROGRAM: u32 = 10;
 const Z_COMING: u32 = 11;
+const Z_TR: u32 = 20;
 const Z_OVERLAY: u32 = 40;
+const Z_GFX: u32 = 60;
+const Z_STINGER: u32 = 80;
+const GFX_STINGER: usize = 8;
+const FOREVER: u64 = u64::MAX;
 const Z_FTB: u32 = 90;
+/// Multiview tiles are scaled to this size before their label is drawn, so
+/// labels look the same however many tiles there are.
+const TILE_W: i32 = 320;
+const TILE_H: i32 = 180;
+/// Tally frame around a multiview tile, in pixels.
+const TALLY_BORDER: i32 = 3;
+const MV_RED: usize = 2;
+const MV_GREEN: usize = 3;
 const GFX_FTB: usize = 9;
 const MAX_DELAY_MS: u32 = 500;
 const MIC_PAD: usize = 100_000;
@@ -51,6 +72,10 @@ fn p_main(n: usize) -> usize {
 }
 fn p_overlay(n: usize, index: usize) -> usize {
     n * 10 + index
+}
+/// Graphics-stage pad of an input during a wipe.
+fn p_tr(n: usize) -> usize {
+    n * 10 + 3
 }
 fn p_tile(n: usize) -> usize {
     n * 10
@@ -79,6 +104,10 @@ struct OverlayRt {
 struct OutputRt {
     out: Output,
     runner: Option<Runner>,
+    route: crate::buses::Route,
+    /// Its own branch of the programme audio: an inter-audio channel hands
+    /// every sample to one reader only, so outputs cannot share one.
+    tap: Option<gst::Bin>,
 }
 
 struct Core {
@@ -116,6 +145,40 @@ struct Core {
     /// Highest input / mic number ever used in this run: numbers are not reused.
     last_slot: usize,
     last_mic: usize,
+    snapshots: BTreeMap<usize, Snapshot>,
+    macros: BTreeMap<usize, Macro>,
+    recording: Option<Recording>,
+    /// Macro running: number and current step (1-based).
+    running_macro: Option<(usize, usize)>,
+    macro_epoch: u64,
+    timer: Timer,
+    failsafe: Option<usize>,
+    tally_targets: Vec<String>,
+    triggers: Vec<crate::triggers::Trigger>,
+    aux: Vec<crate::buses::AuxBus>,
+    replay: crate::replay::ReplayState,
+    stills: Vec<prod::MediaFile>,
+    clips: Vec<prod::MediaFile>,
+    shows: Vec<String>,
+}
+
+struct Recording {
+    number: usize,
+    name: String,
+    steps: Vec<MacroStep>,
+    last: Instant,
+}
+
+/// The key bus pipeline: overlays and graphics on transparent.
+struct KeyBus {
+    runner: Runner,
+    comp: gst::Element,
+    /// Input each overlay source reads ("in3"), to switch only on change.
+    chan: [String; OVERLAYS],
+    /// Last overlay pads before fade to black.
+    ov: [Pad; OVERLAYS],
+    gfx_on: [bool; GFX_LAYERS],
+    ftb: f64,
 }
 
 struct MicRt {
@@ -146,6 +209,7 @@ fn new_slot(n: usize) -> SlotRt {
             status: SlotStatus::Empty,
             error: None,
             audio: SlotAudio::default(),
+            player: None,
         },
         runner: None,
         epoch: 0,
@@ -191,6 +255,20 @@ struct Saved {
     /// Learned cost per input and per mic (percent of one core).
     #[serde(default)]
     costs: Option<(f64, f64)>,
+    #[serde(default)]
+    snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    macros: Vec<Macro>,
+    #[serde(default)]
+    failsafe: Option<usize>,
+    #[serde(default)]
+    tally_targets: Vec<String>,
+    #[serde(default)]
+    triggers: Vec<crate::triggers::Trigger>,
+    #[serde(default)]
+    aux: Vec<crate::buses::AuxBus>,
+    #[serde(default)]
+    replay: Option<crate::replay::ReplayState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,6 +277,8 @@ struct SavedSlot {
     name: String,
     spec: Option<String>,
     audio: SlotAudio,
+    #[serde(default)]
+    player: Option<Player>,
 }
 
 pub struct Mixer {
@@ -224,6 +304,26 @@ pub struct Mixer {
     pub perf: watch::Sender<crate::perf::Perf>,
     frames: Arc<std::sync::atomic::AtomicU64>,
     model: Mutex<crate::perf::Model>,
+    folders: Folders,
+    keybus: Mutex<Option<KeyBus>>,
+    /// Screen outputs: latest JPEG per name, for /output/<name>.mjpg.
+    pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
+    /// Label text drawn on each multiview tile.
+    labels: Mutex<BTreeMap<usize, String>>,
+    /// Replay rings and their recorders, by camera input.
+    replay_rings: Arc<Mutex<BTreeMap<usize, crate::replay::Ring>>>,
+    replay_recs: Mutex<BTreeMap<usize, Runner>>,
+    /// What the replay input plays next: frames and speed; more for a reel.
+    replay_queue: Mutex<std::collections::VecDeque<(Vec<crate::replay::Frame>, f64)>>,
+    /// Aux bus pipelines, by bus.
+    aux_runners: Mutex<Vec<Option<Runner>>>,
+    /// Stinger clip, prerolled and paused at its start, ready to go.
+    stinger: Mutex<Option<Runner>>,
+    /// Web inputs: input → (URL, frame port) the graphics app renders into.
+    web: Mutex<BTreeMap<usize, (String, u16)>>,
+    /// Last frame per input (or when it was started): a source that stalls
+    /// without an error is caught by this, not by its bus.
+    last_frame: Arc<Mutex<BTreeMap<usize, Instant>>>,
     me: Weak<Mixer>,
 }
 
@@ -255,16 +355,25 @@ fn main_launch(f: &Format) -> String {
     let leaky = "queue leaky=downstream max-size-buffers=3";
     let lvl = "interval=100000000 post-messages=true";
     let mut s = format!(
-        "compositor name=pgm background=black ! {caps} ! queue ! gfx.sink_0 \
+        "compositor name=pgm background=black ! {caps} ! tee name=cleant ! queue ! gfx.sink_0 \
+         cleant. ! {leaky} ! intervideosink channel=clean sync=false \
          compositor name=gfx background=black ! {caps_a} ! videoconvert ! {caps} ! queue ! tee name=pgmt \
          pgmt. ! queue ! intervideosink channel=pgm sync=false \
          pgmt. ! {leaky} ! {mv_rate} ! mv.sink_0 \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! gfx.sink_{GFX_FTB} \
+         intervideosrc channel=stinger timeout={FOREVER} ! {caps_a} ! queue ! gfx.sink_{GFX_STINGER} \
          videotestsrc is-live=true pattern=black ! {caps} ! queue ! pgm.sink_1 \
          compositor name=mv background=black ! video/x-raw,format={VIDEO_FORMAT},width={MV_W},height={MV_H},framerate={MV_FPS}/1 ! queue ! tee name=mvt \
-         mvt. ! queue ! intervideosink channel=mv sync=false \
+         mvt. ! queue \
+           ! textoverlay text=PREVIEW halignment=position valignment=position xpos=0.01 ypos=0.46 font-desc=\"Sans Bold 7\" shaded-background=true \
+           ! textoverlay text=PROGRAMME halignment=position valignment=position xpos=0.51 ypos=0.46 font-desc=\"Sans Bold 7\" shaded-background=true \
+           ! clockoverlay halignment=center valignment=top time-format=\"%H:%M:%S\" font-desc=\"Sans Bold 9\" ypad=8 shaded-background=true \
+           ! textoverlay name=mvtimer text=\"\" halignment=center valignment=top ypad=48 font-desc=\"Sans Bold 9\" shaded-background=true \
+           ! queue ! intervideosink channel=mv sync=false \
+         videotestsrc is-live=true pattern=solid-color foreground-color=0xffe0301e ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_RED} \
+         videotestsrc is-live=true pattern=solid-color foreground-color=0xff2fb84a ! video/x-raw,format={VIDEO_FORMAT},width=16,height=16,framerate={MV_FPS}/1 ! queue ! mv.sink_{MV_GREEN} \
          mvt. ! queue leaky=downstream max-size-buffers=1 ! videorate ! video/x-raw,framerate=15/1 ! jpegenc quality=70 ! appsink name=mvjpeg max-buffers=1 drop=true sync=false \
-         audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! queue ! interaudiosink channel=pgma sync=false \
+         audiomixer name=amix ! {AUDIO_CAPS} ! volume name=mvol ! level name=lvlm {lvl} ! tee name=pgmat ! queue ! fakesink sync=false async=false \
          audiotestsrc is-live=true wave=silence ! {AUDIO_CAPS} ! amix.sink_0 "
     );
     for l in 1..=GFX_LAYERS {
@@ -282,24 +391,63 @@ fn main_launch(f: &Format) -> String {
 /// get ghost pads (pgm, ov1, ov2, tile, pvw, audio) linked to the mixers.
 fn slot_branch(f: &Format, n: usize) -> String {
     let caps = f.caps(VIDEO_FORMAT);
+    let caps_a = f.caps("AYUV");
     let mv_rate = format!("videorate ! video/x-raw,framerate={MV_FPS}/1");
     let leaky = "queue leaky=downstream max-size-buffers=3";
     let lvl = "interval=100000000 post-messages=true";
+    let ov = |i: usize| {
+        format!("t{n}. ! valve name=v_ov{i}_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzkey name=k_ov{i}_{n} ! queue name=q_ov{i}_{n}")
+    };
     format!(
-        "intervideosrc channel=in{n} ! {caps} ! tee name=t{n} \
+        "intervideosrc name=vin{n} channel=in{n} ! {caps} ! tee name=t{n} \
          t{n}. ! {leaky} name=q_pgm_{n} \
-         t{n}. ! {leaky} name=q_ov1_{n} \
-         t{n}. ! {leaky} name=q_ov2_{n} \
-         t{n}. ! {leaky} ! {mv_rate} ! queue name=q_tile_{n} \
+         {} \
+         {} \
+         t{n}. ! valve name=v_tr_{n} drop=true ! {leaky} ! videoconvert ! {caps_a} ! lzwipe name=w_{n} ! queue name=q_tr_{n} \
+         t{n}. ! {leaky} ! {mv_rate} ! videoscale ! video/x-raw,width={TILE_W},height={TILE_H},pixel-aspect-ratio=1/1 ! textoverlay name=lbl{n} text=\"\" halignment=left valignment=bottom xpad=6 ypad=4 font-desc=\"Sans Bold 20\" shaded-background=true ! queue name=q_tile_{n} \
          t{n}. ! {leaky} ! {mv_rate} ! queue name=q_pvw_{n} \
-         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! queue name=q_audio_{n}"
+         interaudiosrc channel=ain{n} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=pre{n} {lvl} ! tee name=at{n} ! volume name=vol{n} volume=0 ! level name=lvl{n} {lvl} ! tee name=pt{n} ! queue name=q_audio_{n} \
+         pt{n}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=apost{n} sync=false async=false \
+         at{n}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=aiso{n} sync=false async=false",
+        ov(1),
+        ov(2)
     )
+}
+
+/// Key bus: overlay 1 and 2 (each read from its input and keyed again) and
+/// the graphics layers, on transparent.
+fn keybus_launch(f: &Format) -> String {
+    let caps = f.caps(VIDEO_FORMAT);
+    let caps_a = f.caps("AYUV");
+    let mut s = format!(
+        "compositor name=kb background=transparent ! {caps_a} ! queue ! intervideosink channel=key sync=false \
+         videotestsrc is-live=true pattern=black ! {caps_a} ! queue ! kb.sink_0 "
+    );
+    for i in 1..=OVERLAYS {
+        s.push_str(&format!(
+            "intervideosrc name=kin{i} channel=none ! {caps} ! videoconvert ! {caps_a} ! lzkey name=kk{i} ! queue ! kb.sink_{i} "
+        ));
+    }
+    for l in 1..=GFX_LAYERS {
+        s.push_str(&format!(
+            "intervideosrc channel=gfx{l} timeout={} ! {caps_a} ! queue ! kb.sink_{} ",
+            u64::MAX,
+            10 + l
+        ));
+    }
+    s
+}
+
+/// Tile area without and with tally frame.
+fn inset(a: (i32, i32, i32, i32), b: i32) -> (i32, i32, i32, i32) {
+    (a.0 + b, a.1 + b, (a.2 - 2 * b).max(1), (a.3 - 2 * b).max(1))
 }
 
 fn mic_branch(m: usize) -> String {
     let lvl = "interval=100000000 post-messages=true";
     format!(
-        "interaudiosrc channel=mic{m} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=micpre{m} {lvl} ! volume name=micvol{m} volume=0 ! level name=miclvl{m} {lvl} ! queue name=q_mic_{m}"
+        "interaudiosrc channel=mic{m} {INTER_AUDIO} ! {AUDIO_CAPS} ! level name=micpre{m} {lvl} ! volume name=micvol{m} volume=0 ! level name=miclvl{m} {lvl} ! tee name=mt{m} ! queue name=q_mic_{m} \
+         mt{m}. ! queue leaky=downstream max-size-buffers=50 ! interaudiosink channel=mpost{m} sync=false async=false"
     )
 }
 
@@ -352,6 +500,7 @@ impl Mixer {
                     rect: if i == 1 { Rect::FULL } else { Rect { x: 0.68, y: 0.06, w: 0.28, h: 0.28 } },
                     transition: if i == 1 { OverlayTransition::Fade } else { OverlayTransition::FlyRight },
                     duration_ms: 500,
+                    keyer: Default::default(),
                 },
                 level: 0.0,
                 epoch: 0,
@@ -395,7 +544,27 @@ impl Mixer {
             osc_targets: Vec::new(),
             last_slot: 0,
             last_mic: 0,
+            snapshots: BTreeMap::new(),
+            macros: BTreeMap::new(),
+            recording: None,
+            running_macro: None,
+            macro_epoch: 0,
+            timer: Timer::default(),
+            failsafe: None,
+            tally_targets: Vec::new(),
+            triggers: Vec::new(),
+            aux: (1..=crate::buses::AUX_BUSES).map(crate::buses::AuxBus::new).collect(),
+            replay: Default::default(),
+            stills: Vec::new(),
+            clips: Vec::new(),
+            shows: Vec::new(),
         };
+        // Media live next to the settings file; without one, in a temporary folder.
+        let media_root = config
+            .as_ref()
+            .and_then(|c| c.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::env::temp_dir().join("lz-vision-mixer"));
+        let folders = Folders::under(&media_root);
         let (changed, _) = watch::channel(0u64);
         let (levels, _) = watch::channel(Levels { slots: BTreeMap::new(), master: [-90.0, -90.0], mics: BTreeMap::new(), speech: BTreeMap::new() });
         let (jpeg, _) = watch::channel(Bytes::new());
@@ -421,8 +590,20 @@ impl Mixer {
             perf,
             frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             model: Mutex::new(crate::perf::Model::default()),
+            folders,
+            keybus: Mutex::new(None),
+            displays: Mutex::new(BTreeMap::new()),
+            labels: Mutex::new(BTreeMap::new()),
+            last_frame: Arc::new(Mutex::new(BTreeMap::new())),
+            web: Mutex::new(BTreeMap::new()),
+            stinger: Mutex::new(None),
+            aux_runners: Mutex::new((0..crate::buses::AUX_BUSES).map(|_| None).collect()),
+            replay_rings: Arc::new(Mutex::new(BTreeMap::new())),
+            replay_recs: Mutex::new(BTreeMap::new()),
+            replay_queue: Mutex::new(Default::default()),
             me: me.clone(),
         });
+        mixer.rescan_media();
         mixer.init_pads();
         mixer.attach_jpeg()?;
         mixer.watch_main_bus();
@@ -434,8 +615,13 @@ impl Mixer {
         for l in 1..=GFX_LAYERS {
             mixer.start_frames(l);
         }
+        for i in 1..=crate::buses::AUX_BUSES {
+            mixer.start_aux(i);
+        }
+        mixer.start_replay_recorders();
         mixer.watch_folders();
         mixer.watch_load();
+        mixer.watch_players();
         Ok(mixer)
     }
 
@@ -468,9 +654,18 @@ impl Mixer {
         }
         self.set_pad(&self.gfx, 0, Pad::full(w, h), 1);
         for l in 1..=GFX_LAYERS {
-            self.set_pad(&self.gfx, l, Pad::HIDDEN, 10 + l as u32);
+            self.set_pad(&self.gfx, l, Pad::HIDDEN, Z_GFX + l as u32);
+            if let Some(p) = self.pad(&self.gfx, l) {
+                p.set_property("zorder", Z_GFX + l as u32);
+            }
         }
         self.set_pad(&self.mv, 0, Pad { alpha: 1.0, x: MV_W / 2, y: 0, w: MV_W / 2, h: MV_H / 2 }, 1);
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::HIDDEN, Z_STINGER);
+        if let Some(p) = self.pad(&self.gfx, GFX_STINGER) {
+            p.set_property("zorder", Z_STINGER);
+        }
+        self.set_pad(&self.mv, MV_RED, Pad::HIDDEN, 0);
+        self.set_pad(&self.mv, MV_GREEN, Pad::HIDDEN, 0);
         let _ = (w, h);
     }
 
@@ -481,10 +676,38 @@ impl Mixer {
             let p = if c.program == Some(n) { Pad::full(w, h) } else { Pad::HIDDEN };
             self.set_pad(&self.pgm, p_main(n), p, Z_PROGRAM);
         }
+        self.apply_wipe(c, None);
+        self.apply_tiles(c);
+    }
+
+    /// The wipe branch: open for the preview input while a wipe is selected
+    /// (so the first frame is there when it starts), shown during the wipe.
+    fn apply_wipe(&self, c: &Core, k: Option<f64>) {
+        let wiping = c.transition.kind == TransitionKind::Wipe;
+        let full = Pad::full(self.format.width, self.format.height);
+        for n in c.slot_numbers() {
+            let coming = wiping && c.preview == Some(n);
+            if let Some(v) = self.main.by_name(&format!("v_tr_{n}")) {
+                if v.property::<bool>("drop") == coming {
+                    v.set_property("drop", !coming);
+                }
+            }
+            let shown = match k {
+                Some(k) if coming && k > 0.0 && k < 1.0 => {
+                    if let Some(e) = self.main.by_name(&format!("w_{n}")) {
+                        crate::wipe::apply(&e, c.transition.wipe, k);
+                    }
+                    full
+                }
+                _ => Pad::HIDDEN,
+            };
+            self.set_pad(&self.gfx, p_tr(n), shown, Z_TR);
+        }
     }
 
     fn apply_transition(&self, c: &Core, kind: TransitionKind, k: f64) {
         let (w, h) = (self.format.width, self.format.height);
+        self.apply_wipe(c, (kind == TransitionKind::Wipe).then_some(k));
         let (a, b) = layout::transition(kind, k, w, h);
         for n in c.slot_numbers() {
             if c.program == Some(n) {
@@ -506,31 +729,189 @@ impl Mixer {
             };
             self.set_pad(&self.mv, p_pvw(n), p, 2);
         }
+        if !c.in_transition {
+            self.apply_wipe(c, None);
+        }
+        self.apply_tiles(c);
     }
 
-    /// Tiles for all inputs, in list order.
+    /// Tiles for all inputs, in list order. The programme tile gets a red
+    /// frame, the preview tile a green one: a coloured pad under the tile,
+    /// which shrinks by the frame width.
     fn apply_tiles(&self, c: &Core) {
         let nums = c.slot_numbers();
-        for (n, (x, y, w, h)) in nums.iter().zip(mv_layout(nums.len())) {
+        let (mut red, mut green) = (Pad::HIDDEN, Pad::HIDDEN);
+        for (n, cell) in nums.iter().zip(mv_layout(nums.len())) {
+            let tallied = c.program == Some(*n) || c.preview == Some(*n);
+            let (x, y, w, h) = if tallied { inset(cell, TALLY_BORDER) } else { cell };
             self.set_pad(&self.mv, p_tile(*n), Pad { alpha: 1.0, x, y, w, h }, 1);
+            let frame = Pad { alpha: 1.0, x: cell.0, y: cell.1, w: cell.2, h: cell.3 };
+            if c.program == Some(*n) {
+                red = frame;
+            } else if c.preview == Some(*n) {
+                green = frame;
+            }
+        }
+        self.set_pad(&self.mv, MV_RED, red, 0);
+        self.set_pad(&self.mv, MV_GREEN, green, 0);
+    }
+
+    /// Tile labels: the input's name, set only when it changed.
+    fn apply_labels(&self) {
+        let names: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().map(|s| (s.info.slot, format!("{}  {}", s.info.slot, s.info.name))).collect()
+        };
+        let mut labels = self.labels.lock().unwrap();
+        labels.retain(|n, _| names.iter().any(|(m, _)| m == n));
+        for (n, name) in names {
+            if labels.get(&n) == Some(&name) {
+                continue;
+            }
+            if let Some(e) = self.main.by_name(&format!("lbl{n}")) {
+                e.set_property("text", &name);
+                labels.insert(n, name);
+            }
         }
     }
 
     fn apply_overlay(&self, slots: &[usize], o: &OverlayRt) {
         let (w, h) = (self.format.width, self.format.height);
+        let i = o.o.index;
+        let geometry = if o.level > 0.0 { layout::overlay(o.o.transition, o.level, o.o.rect, w, h) } else { Pad::HIDDEN };
         for &n in slots {
-            let p = if o.o.slot == Some(n) && o.level > 0.0 {
-                layout::overlay(o.o.transition, o.level, o.o.rect, w, h)
-            } else {
-                Pad::HIDDEN
-            };
-            self.set_pad(&self.pgm, p_overlay(n, o.o.index), p, Z_OVERLAY + o.o.index as u32);
+            let chosen = o.o.slot == Some(n);
+            if let Some(v) = self.main.by_name(&format!("v_ov{i}_{n}")) {
+                if v.property::<bool>("drop") == chosen {
+                    v.set_property("drop", !chosen);
+                }
+            }
+            if chosen {
+                if let Some(k) = self.main.by_name(&format!("k_ov{i}_{n}")) {
+                    keyer::apply(&k, &o.o.keyer);
+                }
+            }
+            let p = if chosen { geometry } else { Pad::HIDDEN };
+            self.set_pad(&self.gfx, p_overlay(n, i), p, Z_OVERLAY + i as u32);
         }
+        self.kb_overlay(o, geometry);
     }
 
     fn apply_ftb(&self, c: &Core) {
         let p = Pad { alpha: c.ftb_level, ..Pad::full(self.format.width, self.format.height) };
         self.set_pad(&self.gfx, GFX_FTB, p, Z_FTB);
+        self.kb_ftb(c.ftb_level);
+    }
+
+    // ── key bus ─────────────────────────────────────────────────────────
+
+    fn kb_set(&self, kb: &KeyBus, pad: usize, p: Pad, z: u32) {
+        let Some(sp) = kb.comp.static_pad(&format!("sink_{pad}")) else { return };
+        let p = Pad { alpha: p.alpha * (1.0 - kb.ftb), ..p };
+        if p.alpha <= 0.0 {
+            sp.set_property("alpha", 0.0f64);
+            return;
+        }
+        sp.set_property("xpos", p.x);
+        sp.set_property("ypos", p.y);
+        sp.set_property("width", p.w.max(1));
+        sp.set_property("height", p.h.max(1));
+        sp.set_property("zorder", z);
+        sp.set_property("alpha", p.alpha.min(1.0));
+    }
+
+    fn kb_overlay(&self, o: &OverlayRt, geometry: Pad) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        let i = o.o.index;
+        let chan = o.o.slot.map(|n| format!("in{n}")).unwrap_or_else(|| "none".into());
+        if kb.chan[i - 1] != chan {
+            // An inter source reads its channel when it starts: restart it on the new one.
+            if let Some(src) = kb.runner.pipeline.by_name(&format!("kin{i}")) {
+                let _ = src.set_state(gst::State::Null);
+                src.set_property("channel", &chan);
+                let _ = src.sync_state_with_parent();
+            }
+            kb.chan[i - 1] = chan;
+        }
+        if let Some(k) = kb.runner.pipeline.by_name(&format!("kk{i}")) {
+            keyer::apply(&k, &o.o.keyer);
+        }
+        let p = if o.o.slot.is_some() { geometry } else { Pad::HIDDEN };
+        kb.ov[i - 1] = p;
+        let kb = &*kb;
+        self.kb_set(kb, i, p, Z_OVERLAY + i as u32);
+    }
+
+    fn kb_ftb(&self, level: f64) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        kb.ftb = level;
+        let kb = &*kb;
+        self.kb_all(kb);
+    }
+
+    fn kb_gfx(&self, layer: usize, on: bool) {
+        let mut g = self.keybus.lock().unwrap();
+        let Some(kb) = g.as_mut() else { return };
+        kb.gfx_on[layer - 1] = on;
+        let kb = &*kb;
+        self.kb_all(kb);
+    }
+
+    fn kb_all(&self, kb: &KeyBus) {
+        let full = Pad::full(self.format.width, self.format.height);
+        self.kb_set(kb, 0, Pad::HIDDEN, 0);
+        for i in 1..=OVERLAYS {
+            self.kb_set(kb, i, kb.ov[i - 1], Z_OVERLAY + i as u32);
+        }
+        for l in 1..=GFX_LAYERS {
+            let p = if kb.gfx_on[l - 1] { full } else { Pad::HIDDEN };
+            self.kb_set(kb, 10 + l, p, Z_GFX + l as u32);
+        }
+    }
+
+    /// Starts the key bus if it is not running, set up from the current state.
+    fn keybus_up(&self) -> Result<()> {
+        if self.keybus.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let runner = Runner::start(&keybus_launch(&self.format), false, false, |ev| {
+            if let Event::Error(e) = ev {
+                tracing::error!("key bus: {e}");
+            }
+        })?;
+        let comp = runner.pipeline.by_name("kb").context("kb")?;
+        let kb = KeyBus {
+            runner,
+            comp,
+            chan: std::array::from_fn(|_| "none".to_string()),
+            ov: [Pad::HIDDEN; OVERLAYS],
+            gfx_on: std::array::from_fn(|l| self.gfx_seen[l].load(Ordering::Relaxed)),
+            ftb: 0.0,
+        };
+        *self.keybus.lock().unwrap() = Some(kb);
+        let (ovs, ftb) = {
+            let c = self.core.lock().unwrap();
+            (c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect::<Vec<_>>(), c.ftb_level)
+        };
+        let (w, h) = (self.format.width, self.format.height);
+        for o in &ovs {
+            let g = if o.level > 0.0 { layout::overlay(o.o.transition, o.level, o.o.rect, w, h) } else { Pad::HIDDEN };
+            self.kb_overlay(o, g);
+        }
+        self.kb_ftb(ftb);
+        Ok(())
+    }
+
+    /// Stops the key bus when no key output needs it any more.
+    fn keybus_down_if_unused(&self) {
+        let used = self.core.lock().unwrap().outputs.iter().any(|o| specs::uses_key_bus(o.out.spec.split('#').next().unwrap_or_default()));
+        if !used {
+            if let Some(kb) = self.keybus.lock().unwrap().take() {
+                kb.runner.stop();
+            }
+        }
     }
 
     fn apply_audio(&self, c: &Core) {
@@ -609,6 +990,32 @@ impl Mixer {
                         .collect(),
                 }
             },
+            snapshots: c.snapshots.values().map(|s| SnapshotInfo { number: s.number, name: s.name.clone() }).collect(),
+            macros: c.macros.values().cloned().collect(),
+            recording: c.recording.as_ref().map(|r| MacroActivity { number: r.number, step: r.steps.len() }),
+            running_macro: c.running_macro.map(|(number, step)| MacroActivity { number, step }),
+            shows: c.shows.clone(),
+            stills: c.stills.clone(),
+            clips: c.clips.clone(),
+            media: MediaFolders {
+                stills: self.folders.stills.to_string_lossy().to_string(),
+                clips: self.folders.clips.to_string_lossy().to_string(),
+                shows: self.folders.shows.to_string_lossy().to_string(),
+            },
+            timer: c.timer.state(),
+            failsafe: c.failsafe,
+            tally_targets: c.tally_targets.clone(),
+            displays: self.displays.lock().unwrap().keys().cloned().collect(),
+            triggers: c.triggers.clone(),
+            aux: c.aux.clone(),
+            replay: {
+                let rings = self.replay_rings.lock().unwrap();
+                crate::replay::ReplayState {
+                    buffered_s: c.replay.cameras.iter().map(|n| (*n, rings.get(n).map(|r| r.span_ms() as f64 / 1000.0).unwrap_or(0.0))).collect(),
+                    now_ms: now_ms(),
+                    ..c.replay.clone()
+                }
+            },
         }
     }
 
@@ -635,10 +1042,40 @@ impl Mixer {
                 | Command::GfxCustom { .. }
                 | Command::GfxClear { .. }
                 | Command::GfxRescan
+                | Command::CaptureStill { .. }
+                | Command::DeleteStill { .. }
+                | Command::Timer { .. }
+                | Command::RunMacro { .. }
+                | Command::StopMacro
+                | Command::DeleteShow { .. }
+                | Command::SaveShow { .. }
         );
         if matches!(cmd, Command::Program { .. } | Command::Cut | Command::Auto | Command::Tbar { .. }) {
             self.core.lock().unwrap().vfa.manual(now_ms());
         }
+        // A macro being recorded gets every command that worked, with the pause before it.
+        let record = (self.core.lock().unwrap().recording.is_some() && prod::recordable(&cmd))
+            .then(|| serde_json::to_value(&cmd).ok())
+            .flatten();
+        self.exec(cmd)?;
+        if let Some(command) = record {
+            let mut c = self.core.lock().unwrap();
+            if let Some(r) = c.recording.as_mut() {
+                let delay_ms = if r.steps.is_empty() { 0 } else { r.last.elapsed().as_millis() as u64 };
+                r.steps.push(MacroStep { delay_ms: delay_ms.min(prod::MAX_STEP_DELAY_MS), command });
+                r.last = Instant::now();
+            }
+        }
+        self.notify();
+        if persist {
+            self.save();
+        }
+        Ok(())
+    }
+
+    /// Carries out one command; no recording, saving or notifying (snapshots
+    /// and macros call this for their parts).
+    fn exec(&self, cmd: Command) -> Result<()> {
         match cmd {
             Command::AddInput { spec, name } => {
                 self.add_input(spec, name)?;
@@ -680,11 +1117,28 @@ impl Mixer {
             }
             Command::Cut => self.cut()?,
             Command::Auto => self.auto()?,
-            Command::SetTransition { kind, duration_ms, easing } => {
+            Command::SetTransition { kind, duration_ms, easing, wipe, stinger } => {
                 let mut c = self.core.lock().unwrap();
+                if c.in_transition && (kind.is_some() || stinger.is_some()) {
+                    bail!("a transition is running");
+                }
                 if let Some(k) = kind {
                     c.transition.kind = k;
                 }
+                if let Some(w) = wipe {
+                    c.transition.wipe = crate::wipe::Wipe { softness: w.softness.clamp(0.0, 0.5), ..w };
+                }
+                let stinger_changed = stinger.is_some();
+                if let Some(st) = stinger {
+                    c.transition.stinger = st;
+                }
+                self.apply_wipe(&c, None);
+                let want = (c.transition.kind == TransitionKind::Stinger).then(|| c.transition.stinger.clone()).flatten();
+                drop(c);
+                if stinger_changed || kind.is_some() {
+                    self.prepare_stinger(want)?;
+                }
+                let mut c = self.core.lock().unwrap();
                 if let Some(d) = duration_ms {
                     c.transition.duration_ms = d.min(60_000);
                 }
@@ -694,7 +1148,7 @@ impl Mixer {
             }
             Command::Tbar { value } => self.tbar(value)?,
             Command::Ftb => self.ftb(),
-            Command::Overlay { index, slot, rect, transition, duration_ms } => {
+            Command::Overlay { index, slot, rect, transition, duration_ms, keyer } => {
                 let i = overlay_idx(index)?;
                 let mut c = self.core.lock().unwrap();
                 if let Some(Some(s)) = slot {
@@ -718,6 +1172,9 @@ impl Mixer {
                 }
                 if let Some(d) = duration_ms {
                     o.o.duration_ms = d.min(60_000);
+                }
+                if let Some(k) = keyer {
+                    o.o.keyer = k.clamped();
                 }
                 let snapshot = OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch };
                 self.apply_overlay(&nums, &snapshot);
@@ -940,10 +1397,301 @@ impl Mixer {
                 }
                 self.core.lock().unwrap().osc_targets = clean;
             }
-        }
-        self.notify();
-        if persist {
-            self.save();
+            Command::SaveSnapshot { number, name } => self.save_snapshot(number, name)?,
+            Command::RecallSnapshot { number, take } => self.recall_snapshot(number, take.unwrap_or_default())?,
+            Command::DeleteSnapshot { number } => {
+                self.core.lock().unwrap().snapshots.remove(&number).ok_or_else(|| anyhow!("no snapshot {number}"))?;
+            }
+            Command::RecordMacro { number, name } => {
+                if number == 0 {
+                    bail!("macro numbers start at 1");
+                }
+                let mut c = self.core.lock().unwrap();
+                if c.running_macro.is_some() {
+                    bail!("a macro is running");
+                }
+                let name = name
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| c.macros.get(&number).map(|m| m.name.clone()))
+                    .unwrap_or_else(|| format!("Macro {number}"));
+                c.recording = Some(Recording { number, name, steps: Vec::new(), last: Instant::now() });
+            }
+            Command::StopRecording => {
+                let mut c = self.core.lock().unwrap();
+                let r = c.recording.take().ok_or_else(|| anyhow!("nothing is being recorded"))?;
+                c.macros.insert(r.number, Macro { number: r.number, name: r.name, steps: r.steps });
+            }
+            Command::SetMacro { number, name, steps } => {
+                if number == 0 {
+                    bail!("macro numbers start at 1");
+                }
+                let m = Macro { number, name: if name.trim().is_empty() { format!("Macro {number}") } else { name }, steps };
+                m.check()?;
+                self.core.lock().unwrap().macros.insert(number, m);
+            }
+            Command::RunMacro { number } => self.run_macro(number)?,
+            Command::StopMacro => {
+                let mut c = self.core.lock().unwrap();
+                c.macro_epoch += 1;
+                c.running_macro = None;
+            }
+            Command::DeleteMacro { number } => {
+                self.core.lock().unwrap().macros.remove(&number).ok_or_else(|| anyhow!("no macro {number}"))?;
+            }
+            Command::SaveShow { name } => self.save_show(&name)?,
+            Command::LoadShow { name } => self.load_show(&name)?,
+            Command::DeleteShow { name } => {
+                let path = Folders::inside(&self.folders.shows, &format!("{}.json", name.trim()))?;
+                std::fs::remove_file(&path).with_context(|| format!("cannot delete show '{name}'"))?;
+                self.rescan_media();
+            }
+            Command::CaptureStill { source, name } => self.capture_still(source, name)?,
+            Command::PickKeyColor { index, x, y } => self.pick_key_color(index, x, y)?,
+            Command::DeleteStill { name } => {
+                let path = Folders::inside(&self.folders.stills, &name)?;
+                std::fs::remove_file(&path).with_context(|| format!("cannot delete still '{name}'"))?;
+                self.rescan_media();
+            }
+            Command::Timer { action, countdown_ms } => {
+                let mut c = self.core.lock().unwrap();
+                if let Some(cd) = countdown_ms {
+                    c.timer.countdown_ms = cd.map(|v| v.min(86_400_000));
+                }
+                match action {
+                    Some(TimerAction::Start) => c.timer.start(),
+                    Some(TimerAction::Stop) => c.timer.stop(),
+                    Some(TimerAction::Reset) => c.timer.reset(),
+                    Some(TimerAction::Toggle) => {
+                        if c.timer.state().running {
+                            c.timer.stop()
+                        } else {
+                            c.timer.start()
+                        }
+                    }
+                    None => {}
+                }
+                let text = c.timer.state().text;
+                drop(c);
+                self.show_timer(&text);
+            }
+            Command::SetFailsafe { slot } => {
+                let mut c = self.core.lock().unwrap();
+                if let Some(s) = slot {
+                    if let Some(n) = s {
+                        c.si(n)?;
+                    }
+                    c.failsafe = s;
+                }
+            }
+            Command::Transport { slot, action, position_ms, index } => {
+                if action == player::Action::Item {
+                    let playing = {
+                        let c = self.core.lock().unwrap();
+                        let i = c.si(slot)?;
+                        c.slots[i].info.player.as_ref().map(|p| p.playing).ok_or_else(|| anyhow!("input {slot} plays no clip"))?
+                    };
+                    self.start_item(slot, index.ok_or_else(|| anyhow!("item needs index"))?, playing)?
+                } else {
+                    self.transport(slot, action, position_ms)?
+                }
+            }
+            Command::SetPlayer { slot, items, loop_clip, loop_list, in_ms, out_ms, play_on_program, end_cut_to } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    let i = c.si(slot)?;
+                    if let Some(Some(t)) = end_cut_to {
+                        c.si(t)?;
+                    }
+                    if let Some(it) = &items {
+                        if it.is_empty() || !it.iter().all(|x| player::is_media(x)) {
+                            bail!("playlist items must be clip:<name> or file:<path>");
+                        }
+                    }
+                    let p = c.slots[i].info.player.get_or_insert_with(|| Player { items: Vec::new(), ..Player::single("") });
+                    if let Some(v) = loop_clip {
+                        p.loop_clip = v;
+                    }
+                    if let Some(v) = loop_list {
+                        p.loop_list = v;
+                    }
+                    if let Some(v) = in_ms {
+                        p.in_ms = v;
+                    }
+                    if let Some(v) = out_ms {
+                        p.out_ms = v;
+                    }
+                    if let Some(v) = play_on_program {
+                        p.play_on_program = v;
+                    }
+                    if let Some(v) = end_cut_to {
+                        p.end_cut_to = v;
+                    }
+                    if let Some(it) = items {
+                        p.items = it;
+                        true
+                    } else {
+                        p.items.is_empty()
+                    }
+                };
+                if restart {
+                    self.start_item(slot, 0, false)?;
+                }
+            }
+            Command::SetAux { index, source, muted } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    if let Some(crate::buses::AuxSource::Input { slot }) = &source {
+                        c.si(*slot)?;
+                    }
+                    let a = c.aux.get_mut(index.wrapping_sub(1)).ok_or_else(|| anyhow!("aux bus must be 1..{}", crate::buses::AUX_BUSES))?;
+                    if let Some(m) = muted {
+                        a.muted = m;
+                    }
+                    match source {
+                        Some(s) if s != a.source => {
+                            a.source = s;
+                            a.resume = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if restart {
+                    self.start_aux(index);
+                }
+                self.apply_aux_mute();
+            }
+            Command::AuxBlank { index, on, still } => {
+                {
+                    let mut c = self.core.lock().unwrap();
+                    let a = c.aux.get_mut(index.wrapping_sub(1)).ok_or_else(|| anyhow!("aux bus must be 1..{}", crate::buses::AUX_BUSES))?;
+                    if on {
+                        if a.resume.is_none() {
+                            a.resume = Some((a.source.clone(), a.muted));
+                        }
+                        a.source = match still.filter(|s| !s.trim().is_empty()) {
+                            Some(name) => crate::buses::AuxSource::Still { name },
+                            None => crate::buses::AuxSource::Black,
+                        };
+                        a.muted = true;
+                    } else if let Some((src, muted)) = a.resume.take() {
+                        a.source = src;
+                        a.muted = muted;
+                    }
+                }
+                self.start_aux(index);
+                self.apply_aux_mute();
+            }
+            Command::SetReplay { cameras, buffer_s, slot, speed } => {
+                let restart = {
+                    let mut c = self.core.lock().unwrap();
+                    if let Some(cams) = &cameras {
+                        for n in cams {
+                            c.si(*n)?;
+                        }
+                    }
+                    if let Some(Some(n)) = slot {
+                        c.si(n)?;
+                    }
+                    let r = &mut c.replay;
+                    let mut restart = false;
+                    if let Some(cams) = cameras {
+                        restart |= cams != r.cameras;
+                        r.cameras = cams;
+                    }
+                    if let Some(b) = buffer_s {
+                        r.buffer_s = b.clamp(5, 600);
+                    }
+                    if let Some(s) = slot {
+                        r.slot = s;
+                    }
+                    if let Some(v) = speed {
+                        r.speed = v.clamp(0.1, 2.0);
+                    }
+                    restart
+                };
+                if restart {
+                    self.start_replay_recorders();
+                }
+            }
+            Command::ReplayMark { point } => {
+                let mut c = self.core.lock().unwrap();
+                let now = now_ms();
+                match point {
+                    ReplayPoint::In => {
+                        c.replay.mark_in = Some(now);
+                        c.replay.mark_out = None;
+                    }
+                    ReplayPoint::Out => c.replay.mark_out = Some(now),
+                    ReplayPoint::Clear => {
+                        c.replay.mark_in = None;
+                        c.replay.mark_out = None;
+                    }
+                }
+            }
+            Command::ReplayPlay { camera, speed, seconds } => {
+                let (cam, from, to, speed) = self.replay_range(camera, seconds, speed)?;
+                let frames = self.replay_rings.lock().unwrap().get(&cam).map(|r| r.select(from, to)).unwrap_or_default();
+                if frames.is_empty() {
+                    bail!("nothing recorded there yet");
+                }
+                *self.replay_queue.lock().unwrap() = [(frames, speed)].into();
+                self.replay_next()?;
+            }
+            Command::ReplayStop => {
+                self.replay_queue.lock().unwrap().clear();
+                let pipeline = {
+                    let mut c = self.core.lock().unwrap();
+                    c.replay.playing = false;
+                    let slot = c.replay.slot;
+                    slot.and_then(|s| c.si(s).ok()).and_then(|i| c.slots[i].runner.as_ref().map(|r| r.pipeline.clone()))
+                };
+                // Stands on the current frame.
+                if let Some(p) = pipeline {
+                    let _ = p.set_state(gst::State::Paused);
+                }
+            }
+            Command::ReplayAddClip { camera, seconds } => {
+                let (cam, from, to, _) = self.replay_range(camera, seconds, None)?;
+                self.core.lock().unwrap().replay.clips.push(crate::replay::Clip { camera: cam, from_ms: from, to_ms: to });
+            }
+            Command::ReplayClearClips => self.core.lock().unwrap().replay.clips.clear(),
+            Command::ReplayReel { speed } => {
+                let (clips, speed) = {
+                    let c = self.core.lock().unwrap();
+                    (c.replay.clips.clone(), speed.unwrap_or(c.replay.speed).clamp(0.1, 2.0))
+                };
+                let rings = self.replay_rings.lock().unwrap();
+                let queue: std::collections::VecDeque<_> = clips
+                    .iter()
+                    .filter_map(|cl| rings.get(&cl.camera).map(|r| r.select(cl.from_ms, cl.to_ms)))
+                    .filter(|f| !f.is_empty())
+                    .map(|f| (f, speed))
+                    .collect();
+                drop(rings);
+                if queue.is_empty() {
+                    bail!("no clips in the reel (or they have left the buffer)");
+                }
+                *self.replay_queue.lock().unwrap() = queue;
+                self.replay_next()?;
+            }
+            Command::SetTriggers { triggers } => {
+                if triggers.iter().any(|t| t.macro_number == 0) {
+                    bail!("macro numbers start at 1");
+                }
+                self.core.lock().unwrap().triggers = triggers;
+            }
+            Command::SetTally { targets } => {
+                let mut clean = Vec::new();
+                for t in targets {
+                    let t = t.trim().to_string();
+                    crate::tsl::parse_target(&t)?;
+                    if !clean.contains(&t) {
+                        clean.push(t);
+                    }
+                }
+                self.core.lock().unwrap().tally_targets = clean;
+            }
         }
         Ok(())
     }
@@ -956,10 +1704,11 @@ impl Mixer {
         let bin = gst::parse::bin_from_description(&slot_branch(&self.format, n), false)?;
         bin.set_property("name", format!("slot{n}"));
         let amix = self.main.by_name("amix").context("amix")?;
-        let links: [(&str, &gst::Element, usize); 6] = [
+        let links: [(&str, &gst::Element, usize); 7] = [
             ("pgm", &self.pgm, p_main(n)),
-            ("ov1", &self.pgm, p_overlay(n, 1)),
-            ("ov2", &self.pgm, p_overlay(n, 2)),
+            ("tr", &self.gfx, p_tr(n)),
+            ("ov1", &self.gfx, p_overlay(n, 1)),
+            ("ov2", &self.gfx, p_overlay(n, 2)),
             ("tile", &self.mv, p_tile(n)),
             ("pvw", &self.mv, p_pvw(n)),
             ("audio", &amix, n),
@@ -978,6 +1727,12 @@ impl Mixer {
             // Hidden until the mixer decides otherwise; tiles get placed below.
             if *name != "audio" {
                 sink.set_property("alpha", 0.0f64);
+            }
+            if name.starts_with("ov") {
+                sink.set_property("zorder", Z_OVERLAY + if *name == "ov1" { 1 } else { 2 });
+            }
+            if *name == "tr" {
+                sink.set_property("zorder", Z_TR);
             }
             bin.static_pad(name).context("ghost")?.link(&sink)?;
         }
@@ -1042,6 +1797,7 @@ impl Mixer {
     }
 
     fn remove_input(&self, slot: usize) -> Result<()> {
+        let mut aux_back = Vec::new();
         let rt = {
             let mut c = self.core.lock().unwrap();
             let i = c.si(slot)?;
@@ -1066,6 +1822,19 @@ impl Mixer {
             if c.vfa.cfg.wide_slot == Some(slot) {
                 c.vfa.cfg.wide_slot = None;
             }
+            if c.failsafe == Some(slot) {
+                c.failsafe = None;
+            }
+            c.replay.cameras.retain(|n| *n != slot);
+            if c.replay.slot == Some(slot) {
+                c.replay.slot = None;
+            }
+            for a in &mut c.aux {
+                if a.source == (crate::buses::AuxSource::Input { slot }) {
+                    a.source = crate::buses::AuxSource::Program;
+                    aux_back.push(a.index);
+                }
+            }
             c.vfa.cfg.rules.retain(|r| r.camera != slot && r.source != format!("slot:{slot}"));
             rt
         };
@@ -1074,6 +1843,10 @@ impl Mixer {
         }
         if let Some(bin) = self.slot_bins.lock().unwrap().remove(&slot) {
             self.remove_branch(bin);
+        }
+        self.web_stopped(slot);
+        for i in aux_back {
+            self.start_aux(i);
         }
         let c = self.core.lock().unwrap();
         self.apply_tiles(&c);
@@ -1121,6 +1894,14 @@ impl Mixer {
             let i = c.si(slot)?;
             let s = &mut c.slots[i];
             s.epoch += 1;
+            // A clip keeps its player (playlist, in/out) while it stays the current item.
+            s.info.player = match &spec {
+                Some(sp) if player::is_media(sp) => Some(match &s.info.player {
+                    Some(p) if p.current() == Some(sp.as_str()) => p.clone(),
+                    _ => Player::single(sp),
+                }),
+                _ => None,
+            };
             s.info.spec = spec.clone();
             s.info.error = None;
             s.info.status = if spec.is_some() { SlotStatus::Starting } else { SlotStatus::Empty };
@@ -1133,6 +1914,7 @@ impl Mixer {
         if let Some(r) = old {
             r.stop();
         }
+        self.web_stopped(slot);
         if let Some(spec) = spec {
             self.start_input(slot, &spec, name);
         }
@@ -1169,7 +1951,7 @@ impl Mixer {
                     specs::InputPlan { launch: String::new(), looping: false, retry: true, name: vid.to_string() }
                 })
             }
-            None => specs::input(spec, &self.format, slot, has),
+            None => self.media_spec(spec).and_then(|s| specs::input(&s, &self.format, slot, has)),
         };
         let mut c = self.core.lock().unwrap();
         // The input may have been removed or changed meanwhile.
@@ -1199,10 +1981,78 @@ impl Mixer {
                 m.input_event(slot, epoch, retry, &spec_owned, ev);
             }
         };
-        let started = match prebuilt {
-            Some(p) => Runner::start_pipeline(p, false, false, on_event),
-            None => Runner::start(&plan.launch, plan.looping, false, on_event),
+        if player::is_media(spec) && c.slots[i].info.player.is_none() {
+            c.slots[i].info.player = Some(Player::single(spec));
+        }
+        let media = c.slots[i].info.player.clone();
+        let replay = spec == "replay";
+        // A paused clip (or an ended replay) holds its frame: the mixer's reader must not fall back to black.
+        if let Some(v) = self.main.by_name(&format!("vin{slot}")) {
+            v.set_property("timeout", if media.is_some() || replay { u64::MAX } else { 1_000_000_000u64 });
+        }
+        let started = match (prebuilt, &media) {
+            (Some(p), _) => Runner::start_pipeline(p, false, false, on_event),
+            (None, Some(_)) => gst::parse::launch(&plan.launch)
+                .map_err(anyhow::Error::from)
+                .and_then(|e| e.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline")))
+                .and_then(|p| {
+                    // The end is taken from the picture (see below): the pipeline only ends when
+                    // every sink has, and a clip without sound never feeds its audio branch.
+                    let me = self.me.clone();
+                    let weak = p.downgrade();
+                    on_video_eos(&p, &format!("in{slot}"), move || {
+                        let (Some(m), Some(p)) = (me.upgrade(), weak.upgrade()) else { return };
+                        if let EosAction::Seek(ms) = m.player_end(slot, epoch) {
+                            seek_media(&p, ms, true);
+                        }
+                    });
+                    Runner::start_media(p, false, on_event, || EosAction::Hold)
+                }),
+            (None, None) if replay => gst::parse::launch(&plan.launch)
+                .map_err(anyhow::Error::from)
+                .and_then(|e| e.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline")))
+                .and_then(|p| {
+                    let me = self.me.clone();
+                    on_video_eos(&p, &format!("in{slot}"), move || {
+                        if let Some(m) = me.upgrade() {
+                            m.replay_ended(slot, epoch);
+                        }
+                    });
+                    Runner::start_media(p, false, on_event, || EosAction::Hold)
+                }),
+            (None, None) => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
+        if let (Ok(r), true) = (&started, replay) {
+            let next = self.replay_queue.lock().unwrap().pop_front();
+            self.feed_replay(r, next);
+        }
+        if let (Ok(r), Some(url)) = (&started, spec.strip_prefix("web:")) {
+            // The core is locked here; the port and the message to the app come from elsewhere.
+            let (me, pipeline, url) = (self.me.clone(), r.pipeline.clone(), url.to_string());
+            std::thread::spawn(move || {
+                if let Some(m) = me.upgrade() {
+                    m.web_started(&pipeline, slot, &url, epoch);
+                }
+            });
+        }
+        if let (Ok(r), Some(p)) = (&started, &media) {
+            // Cued: stand on the in point; playing: start from there.
+            let pipeline = r.pipeline.clone();
+            let (play, start) = (p.playing, p.start_ms());
+            if !play {
+                let _ = pipeline.set_state(gst::State::Paused);
+            }
+            if start > 0 {
+                std::thread::spawn(move || {
+                    let _ = pipeline.state(gst::ClockTime::from_seconds(3));
+                    seek_media(&pipeline, start, play);
+                });
+            }
+        }
+        self.last_frame.lock().unwrap().insert(slot, Instant::now());
+        if let Ok(r) = &started {
+            self.watch_frames(r, slot);
+        }
         match started {
             Ok(r) => c.slots[i].runner = Some(r),
             Err(e) => {
@@ -1229,7 +2079,7 @@ impl Mixer {
                 return;
             }
             let s = &mut c.slots[i];
-            match ev {
+            let old = match ev {
                 Event::Running => {
                     s.info.status = SlotStatus::Running;
                     s.info.error = None;
@@ -1245,7 +2095,11 @@ impl Mixer {
                     s.info.error = Some("source ended".into());
                     s.runner.take()
                 }
+            };
+            if old.is_some() {
+                self.failsafe_take(&mut c, slot);
             }
+            old
         };
         self.notify();
         if let Some(r) = old {
@@ -1296,6 +2150,10 @@ impl Mixer {
             }
             if c.preview.is_none() || c.preview == c.program {
                 bail!("nothing new on preview");
+            }
+            if c.transition.kind == TransitionKind::Stinger && c.program.is_some() {
+                drop(c);
+                return self.run_stinger();
             }
             if c.transition.kind == TransitionKind::Cut || c.transition.duration_ms == 0 || c.program.is_none() {
                 drop(c);
@@ -1381,7 +2239,7 @@ impl Mixer {
                 c.in_transition = true;
             }
             let kind = match c.transition.kind {
-                TransitionKind::Cut => TransitionKind::Mix,
+                TransitionKind::Cut | TransitionKind::Stinger => TransitionKind::Mix,
                 k => k,
             };
             c.trans_k = k;
@@ -1454,34 +2312,79 @@ impl Mixer {
         });
     }
 
-    fn add_output(&self, spec: String) -> Result<()> {
-        // Audio devices are built from the device monitor, not a launch line.
-        let device_pipeline = match spec.strip_prefix("audio:") {
-            Some(id) => {
-                let c = self.core.lock().unwrap();
-                let dev = c
-                    .out_devices
-                    .iter()
-                    .find(|d| d.info.id == id)
-                    .ok_or_else(|| anyhow!("audio output '{id}' not found"))?;
-                Some(devices::output_pipeline(dev)?)
+    fn add_output(&self, full_spec: String) -> Result<()> {
+        let (spec, route, audio_route) = crate::buses::split_routing(&full_spec)?;
+        let display = specs::display_name(&spec);
+        if let Some(d) = &display {
+            if self.displays.lock().unwrap().contains_key(d) {
+                bail!("a screen output named '{d}' exists already");
             }
-            None => None,
-        };
-        let plan = match device_pipeline {
-            Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
-            None => specs::output(&spec, &self.format, has)?,
-        };
+        }
         let id = {
             let mut c = self.core.lock().unwrap();
             let id = format!("o{}", c.next_output);
             c.next_output += 1;
-            c.outputs.push(OutputRt {
-                out: Output { id: id.clone(), spec: spec.clone(), status: OutputStatus::Starting, error: None },
-                runner: None,
-            });
             id
         };
+        let audio = format!("pgma_{id}");
+        // Audio devices are built from the device monitor, not a launch line.
+        let device_pipeline = match spec.strip_prefix("audio:") {
+            Some(dev_id) => {
+                let c = self.core.lock().unwrap();
+                let dev = c
+                    .out_devices
+                    .iter()
+                    .find(|d| d.info.id == dev_id)
+                    .ok_or_else(|| anyhow!("audio output '{dev_id}' not found"))?;
+                Some(devices::output_pipeline(dev, &audio)?)
+            }
+            None => None,
+        };
+        // Mix-minus: the programme sound without one input, mixed in the output itself.
+        let minus = match audio_route {
+            crate::buses::AudioRoute::Program => None,
+            crate::buses::AudioRoute::MinusInput(n) => {
+                let c = self.core.lock().unwrap();
+                c.si(n)?;
+                if c.outputs.iter().any(|o| o.out.spec.contains("#audio=minus:")) {
+                    bail!("one mix-minus output at a time");
+                }
+                let inputs = c.slot_numbers();
+                let mics: Vec<usize> = c.mics.iter().map(|m| m.info.mic).collect();
+                Some(crate::buses::minus_audio(&inputs, &mics, n, specs::INTER_AUDIO, specs::AUDIO_CAPS))
+            }
+        };
+        let audio_head = match &minus {
+            Some((head, _)) => head.clone(),
+            None => specs::audio_chain(&audio),
+        };
+        let mut plan = match device_pipeline {
+            Some(_) => specs::OutputPlan { launch: String::new(), needs_eos: false },
+            None => match spec.strip_prefix("iso:") {
+                Some(folder) => self.iso_plan(folder, &audio)?,
+                None => specs::output(&spec, &self.format, has, &audio_head, &route.channel())?,
+            },
+        };
+        if let Some((_, branches)) = &minus {
+            if plan.launch.contains("audiomixer name=mm") {
+                plan.launch.push_str(branches);
+            }
+        }
+        if specs::uses_key_bus(&spec) {
+            self.keybus_up()?;
+        }
+        let tap = if device_pipeline.is_some() || plan.launch.contains(&format!("channel={audio}")) {
+            Some(self.add_audio_tap(&audio)?)
+        } else {
+            None
+        };
+        self.core.lock().unwrap().outputs.push(OutputRt {
+            out: Output { id: id.clone(), spec: full_spec.clone(), status: OutputStatus::Starting, error: None },
+            runner: None,
+            route: route.clone(),
+            tap,
+        });
+        self.apply_aux_mute();
         let me = self.me.clone();
         let id2 = id.clone();
         let on_event = move |ev| {
@@ -1511,6 +2414,16 @@ impl Mixer {
             Some(p) => Runner::start_pipeline(p, false, false, on_event),
             None => Runner::start(&plan.launch, false, plan.needs_eos, on_event),
         };
+        if let Ok(r) = &r {
+            if let Some(ko) = r.pipeline.by_name("ko") {
+                if let (Some(sig), Some(e)) = (specs::key_signal(&spec), ko.downcast_ref::<keyer::LzKeyOut>()) {
+                    e.set(sig);
+                }
+            }
+            if let Some(d) = &display {
+                self.attach_display(r, d);
+            }
+        }
         let mut c = self.core.lock().unwrap();
         let o = c.outputs.iter_mut().find(|o| o.out.id == id).unwrap();
         match r {
@@ -1520,7 +2433,110 @@ impl Mixer {
                 o.out.error = Some(format!("{e:#}"));
             }
         }
+        drop(c);
+        if specs::uses_key_bus(&spec) {
+            self.keybus_down_if_unused();
+        }
         Ok(())
+    }
+
+    /// ISO recording: every input that has a source, and the programme, each
+    /// into a file of its own, started and stopped together.
+    fn iso_plan(&self, folder: &str, pgm_audio: &str) -> Result<specs::OutputPlan> {
+        let inputs: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().filter(|s| s.info.spec.is_some()).map(|s| (s.info.slot, s.info.name.clone())).collect()
+        };
+        if self.core.lock().unwrap().outputs.iter().any(|o| o.out.spec.starts_with("iso:")) {
+            bail!("an ISO recording is running already");
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        specs::iso(folder, &inputs, &self.format, has, pgm_audio, stamp)
+    }
+
+    /// A branch of the programme audio into its own inter-audio channel.
+    fn add_audio_tap(&self, channel: &str) -> Result<gst::Bin> {
+        let bin = gst::parse::bin_from_description(
+            &format!("queue leaky=downstream max-size-buffers=50 ! volume name=tapvol ! interaudiosink channel={channel} sync=false async=false"),
+            true,
+        )?;
+        self.main.add(&bin)?;
+        let tee = self.main.by_name("pgmat").context("pgmat")?;
+        let src = tee.request_pad_simple("src_%u").context("tee pad")?;
+        src.link(&bin.static_pad("sink").context("tap sink")?)?;
+        bin.sync_state_with_parent()?;
+        Ok(bin)
+    }
+
+    fn remove_audio_tap(&self, bin: gst::Bin) {
+        if let Some(peer) = bin.static_pad("sink").and_then(|p| p.peer()) {
+            let _ = peer.unlink(&bin.static_pad("sink").unwrap());
+            if let Some(tee) = peer.parent_element() {
+                tee.release_request_pad(&peer);
+            }
+        }
+        let _ = bin.set_state(gst::State::Null);
+        let _ = self.main.remove(&bin);
+    }
+
+    /// Screen output: every JPEG from the pipeline goes to /output/<name>.mjpg.
+    fn attach_display(&self, r: &Runner, name: &str) {
+        let Some(sink) = r.pipeline.by_name("disp").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) else { return };
+        let (tx, _) = watch::channel(Bytes::new());
+        let tx2 = tx.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(buf) = sample.buffer() {
+                        if let Ok(map) = buf.map_readable() {
+                            tx2.send_replace(Bytes::copy_from_slice(map.as_slice()));
+                        }
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        self.displays.lock().unwrap().insert(name.to_string(), tx);
+        self.push_displays();
+    }
+
+    /// A web input listens on a free port; the graphics app renders the page into it.
+    fn web_started(&self, pipeline: &gst::Pipeline, slot: usize, url: &str, epoch: u64) {
+        let Some(src) = pipeline.by_name("websrc") else { return };
+        let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+        let port = src.property::<i32>("current-port");
+        if port <= 0 {
+            tracing::error!("web input {slot}: no port");
+            return;
+        }
+        {
+            let c = self.core.lock().unwrap();
+            if c.si(slot).ok().map(|i| c.slots[i].epoch) != Some(epoch) {
+                return;
+            }
+        }
+        self.web.lock().unwrap().insert(slot, (url.to_string(), port as u16));
+        let _ = self.to_renderer(serde_json::json!({"type": "web", "slot": slot, "url": url, "port": port}));
+    }
+
+    fn web_stopped(&self, slot: usize) {
+        if self.web.lock().unwrap().remove(&slot).is_some() {
+            let _ = self.to_renderer(serde_json::json!({"type": "webStop", "slot": slot}));
+        }
+    }
+
+    /// Screen outputs for the graphics app, which can open them full screen on a chosen display.
+    fn displays_message(&self) -> String {
+        let names: Vec<String> = self.displays.lock().unwrap().keys().cloned().collect();
+        serde_json::json!({"type": "displays", "names": names}).to_string()
+    }
+
+    fn push_displays(&self) {
+        let msg = self.displays_message();
+        if let Some((_, tx)) = &self.core.lock().unwrap().renderer {
+            let _ = tx.send(msg);
+        }
     }
 
     fn remove_output(&self, id: &str) -> Result<()> {
@@ -1532,6 +2548,14 @@ impl Mixer {
         if let Some(r) = rt.runner {
             r.stop();
         }
+        if let Some(t) = rt.tap {
+            self.remove_audio_tap(t);
+        }
+        if let Some(d) = specs::display_name(rt.out.spec.split('#').next().unwrap_or_default()) {
+            self.displays.lock().unwrap().remove(&d);
+            self.push_displays();
+        }
+        self.keybus_down_if_unused();
         Ok(())
     }
 
@@ -1542,6 +2566,12 @@ impl Mixer {
             if let Some(r) = o.runner {
                 r.stop();
             }
+        }
+        if let Some(kb) = self.keybus.lock().unwrap().take() {
+            kb.runner.stop();
+        }
+        if let Some(st) = self.stinger.lock().unwrap().take() {
+            st.stop();
         }
         let _ = self.main.set_state(gst::State::Null);
     }
@@ -1640,7 +2670,13 @@ impl Mixer {
 
     fn save(&self) {
         let Some(path) = &self.config else { return };
-        let saved = {
+        let saved = self.saved();
+        write_json(path, &saved);
+    }
+
+    /// Everything that is kept: the settings file and show files.
+    fn saved(&self) -> Saved {
+        {
             let c = self.core.lock().unwrap();
             Saved {
                 slots: c
@@ -1651,6 +2687,7 @@ impl Mixer {
                         name: s.info.name.clone(),
                         spec: s.info.spec.clone(),
                         audio: s.info.audio.clone(),
+                        player: s.info.player.clone(),
                     })
                     .collect(),
                 transition: Some(c.transition.clone()),
@@ -1665,15 +2702,23 @@ impl Mixer {
                     let (a, b, measured) = self.model.lock().unwrap().costs();
                     measured.then_some((a, b))
                 },
+                snapshots: c.snapshots.values().cloned().collect(),
+                macros: c.macros.values().cloned().collect(),
+                failsafe: c.failsafe,
+                tally_targets: c.tally_targets.clone(),
+                triggers: c.triggers.clone(),
+                aux: c
+                    .aux
+                    .iter()
+                    .map(|a| match &a.resume {
+                        // Kept un-blanked: after a restart the bus is back on its source.
+                        Some((src, muted)) => crate::buses::AuxBus { source: src.clone(), muted: *muted, resume: None, ..a.clone() },
+                        None => a.clone(),
+                    })
+                    .collect(),
+                // Marks and clips refer to this run's clock: not kept.
+                replay: Some(crate::replay::ReplayState { mark_in: None, mark_out: None, clips: vec![], ..c.replay.clone() }),
             }
-        };
-        let Ok(json) = serde_json::to_vec_pretty(&saved) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
         }
     }
 
@@ -1694,12 +2739,18 @@ impl Mixer {
     fn restore(&self) {
         let fresh = Saved {
             slots: (1..=8)
-                .map(|n| SavedSlot { slot: n, name: format!("Input {n}"), spec: None, audio: SlotAudio::default() })
+                .map(|n| SavedSlot { slot: n, name: format!("Input {n}"), spec: None, audio: SlotAudio::default(), player: None })
                 .collect(),
             mics: (1..=4).map(|m| new_mic(m).info).collect(),
             ..Default::default()
         };
         let saved = self.load_saved().unwrap_or(fresh);
+        self.restore_from(saved);
+    }
+
+    /// Builds inputs, mics and settings from a settings file or a show.
+    /// Expects no inputs or mics to exist.
+    fn restore_from(&self, saved: Saved) {
         for s in &saved.slots {
             if let Err(e) = self.add_slot_branch(s.slot) {
                 tracing::error!("input {}: {e:#}", s.slot);
@@ -1721,6 +2772,11 @@ impl Mixer {
                 let mut rt = new_slot(s.slot);
                 rt.info.name = s.name;
                 rt.info.audio = s.audio;
+                rt.info.player = s.player.map(|mut p| {
+                    // A single looping background clip plays on as before; a playlist comes back cued.
+                    p.playing = p.items.len() == 1 && p.loop_clip && !p.play_on_program;
+                    p
+                });
                 if let Some(spec) = s.spec {
                     rt.info.spec = Some(spec.clone());
                     rt.info.status = SlotStatus::Starting;
@@ -1730,6 +2786,15 @@ impl Mixer {
             }
             if let Some(t) = saved.transition {
                 c.transition = t;
+                let want = (c.transition.kind == TransitionKind::Stinger).then(|| c.transition.stinger.clone()).flatten();
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    if let Some(m) = me.upgrade() {
+                        if let Err(e) = m.prepare_stinger(want) {
+                            tracing::warn!("stinger: {e:#}");
+                        }
+                    }
+                });
             }
             for o in saved.overlays {
                 if let Some(rt) = c.overlays.get_mut(o.index.wrapping_sub(1)) {
@@ -1752,10 +2817,30 @@ impl Mixer {
                 c.vfa = Vfa::new(crate::vfa::VfaConfig { enabled: false, ..v });
             }
             c.osc_targets = saved.osc_targets;
-            self.model.lock().unwrap().prior = saved.costs;
+            c.snapshots = saved.snapshots.into_iter().map(|s| (s.number, s)).collect();
+            c.macros = saved.macros.into_iter().filter(|m| m.check().is_ok()).map(|m| (m.number, m)).collect();
+            c.tally_targets = saved.tally_targets.into_iter().filter(|t| crate::tsl::parse_target(t).is_ok()).collect();
+            c.triggers = saved.triggers;
+            if let Some(r) = saved.replay {
+                c.replay = r;
+            }
+            for a in saved.aux {
+                if let Some(slot) = c.aux.get_mut(a.index.wrapping_sub(1)) {
+                    *slot = a;
+                }
+            }
+            if saved.costs.is_some() {
+                self.model.lock().unwrap().prior = saved.costs;
+            }
             let nums = c.slot_numbers();
             c.program = saved.program.filter(|n| nums.contains(n));
             c.preview = saved.preview.filter(|n| nums.contains(n));
+            c.failsafe = saved.failsafe.filter(|n| nums.contains(n));
+            let ovs: Vec<OverlayRt> =
+                c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect();
+            for o in &ovs {
+                self.apply_overlay(&nums, o);
+            }
             self.apply_tiles(&c);
             self.apply_program(&c);
             self.apply_preview(&c);
@@ -1928,6 +3013,10 @@ impl Mixer {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(m) = me.upgrade() else { return };
+                // The stores are folders: files dropped in show up by themselves.
+                if m.rescan_media() {
+                    m.notify();
+                }
                 let folders: Vec<(usize, String, String)> = m
                     .core
                     .lock()
@@ -1981,9 +3070,20 @@ impl Mixer {
             let mut last_counts = (usize::MAX, usize::MAX);
             let mut slow_secs = 0;
             let mut sys_avg: std::collections::VecDeque<f64> = Default::default();
+            let mut last_timer = String::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(m) = me.upgrade() else { return };
+                m.apply_labels();
+                m.check_stall();
+                let t = m.core.lock().unwrap().timer.state();
+                if t.text != last_timer {
+                    m.show_timer(&t.text);
+                    if t.running {
+                        m.notify();
+                    }
+                    last_timer = t.text;
+                }
                 sys.refresh_cpu_usage();
                 sys.refresh_memory();
                 if let Some(pid) = pid {
@@ -2108,6 +3208,8 @@ impl Mixer {
             "framePorts": self.frame_ports,
         });
         let _ = tx.send(hello.to_string());
+        let _ = tx.send(self.displays_message());
+
         let id = {
             let mut c = self.core.lock().unwrap();
             c.renderer_epoch += 1;
@@ -2115,6 +3217,22 @@ impl Mixer {
             c.renderer = Some((id, tx));
             id
         };
+        // Web inputs start again with a fresh port: the server source does not
+        // notice that the old app went away, and serves one connection only.
+        let web: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().filter_map(|s| s.info.spec.clone().filter(|sp| sp.starts_with("web:")).map(|sp| (s.info.slot, sp))).collect()
+        };
+        if !web.is_empty() {
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                let Some(m) = me.upgrade() else { return };
+                for (slot, spec) in web {
+                    let _ = m.set_input(slot, Some(spec), None);
+                }
+                m.notify();
+            });
+        }
         self.notify();
         id
     }
@@ -2202,6 +3320,7 @@ impl Mixer {
                 if let (Some(sink), Some(pad)) = (r.pipeline.by_name("sink"), self.pad(&self.gfx, layer)) {
                     let seen = self.gfx_seen[layer - 1].clone();
                     let (w, h) = (f.width, f.height);
+                    let me = self.me.clone();
                     if let Some(sinkpad) = sink.static_pad("sink") {
                         sinkpad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                             if !seen.swap(true, Ordering::Relaxed) {
@@ -2210,6 +3329,13 @@ impl Mixer {
                                 pad.set_property("width", w);
                                 pad.set_property("height", h);
                                 pad.set_property("alpha", 1.0f64);
+                                // Not from the streaming thread: the key bus lock may be held elsewhere.
+                                let me = me.clone();
+                                std::thread::spawn(move || {
+                                    if let Some(m) = me.upgrade() {
+                                        m.kb_gfx(layer, true);
+                                    }
+                                });
                             }
                             gst::PadProbeReturn::Ok
                         });
@@ -2222,6 +3348,997 @@ impl Mixer {
             Err(e) => tracing::error!("graphics layer {layer}: cannot listen on port {port}: {e:#}"),
         }
     }
+}
+
+impl Mixer {
+    // ── snapshots ───────────────────────────────────────────────────────
+
+    fn save_snapshot(&self, number: usize, name: Option<String>) -> Result<()> {
+        if number == 0 {
+            bail!("snapshot numbers start at 1");
+        }
+        let mut c = self.core.lock().unwrap();
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| c.snapshots.get(&number).map(|s| s.name.clone()))
+            .unwrap_or_else(|| format!("Snapshot {number}"));
+        let snap = Snapshot {
+            number,
+            name,
+            program: c.program,
+            preview: c.preview,
+            transition: c.transition.clone(),
+            overlays: c.overlays.iter().map(|o| o.o.clone()).collect(),
+            graphics: c
+                .gfx
+                .iter()
+                .map(|l| prod::SnapGraphic {
+                    layer: l.layer,
+                    graphic_id: l.graphic_id.clone(),
+                    data: l.data.clone(),
+                    playing: l.status == GfxStatus::Playing,
+                })
+                .collect(),
+            audio: c.slots.iter().map(|s| (s.info.slot, s.info.audio.clone())).collect(),
+            mics: c
+                .mics
+                .iter()
+                .map(|m| prod::SnapMic { mic: m.info.mic, volume: m.info.volume, muted: m.info.muted, in_program: m.info.in_program })
+                .collect(),
+            master: c.master.clone(),
+        };
+        c.snapshots.insert(number, snap);
+        Ok(())
+    }
+
+    /// Settings first (audio, transition, overlay sources and keys), then
+    /// what goes on air: overlays in or out, the programme source, graphics.
+    /// Inputs that no longer exist are left out.
+    fn recall_snapshot(&self, number: usize, take: Take) -> Result<()> {
+        let snap = self.core.lock().unwrap().snapshots.get(&number).cloned().ok_or_else(|| anyhow!("no snapshot {number}"))?;
+        let (nums, overlay_moves, program_now) = {
+            let mut c = self.core.lock().unwrap();
+            let nums = c.slot_numbers();
+            c.transition = snap.transition.clone();
+            for (n, a) in &snap.audio {
+                if let Ok(i) = c.si(*n) {
+                    c.slots[i].info.audio = a.clone();
+                }
+            }
+            for m in &snap.mics {
+                if let Ok(i) = c.mi(m.mic) {
+                    let x = &mut c.mics[i].info;
+                    x.volume = m.volume;
+                    x.muted = m.muted;
+                    x.in_program = m.in_program;
+                }
+            }
+            c.master = snap.master.clone();
+            let mut moves = Vec::new();
+            for so in &snap.overlays {
+                let Some(i) = c.overlays.iter().position(|o| o.o.index == so.index) else { continue };
+                let o = &mut c.overlays[i];
+                let on_air = o.o.on_air;
+                o.o = Overlay { on_air, slot: so.slot.filter(|n| nums.contains(n)), ..so.clone() };
+                let target = so.on_air && o.o.slot.is_some();
+                if target != on_air {
+                    moves.push((i, target));
+                }
+            }
+            let ovs: Vec<OverlayRt> =
+                c.overlays.iter().map(|o| OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch }).collect();
+            for o in &ovs {
+                self.apply_overlay(&nums, o);
+            }
+            self.apply_audio(&c);
+            self.apply_delays(&c);
+            (nums, moves, c.program)
+        };
+        for (i, on) in overlay_moves {
+            self.overlay_on(i, on);
+        }
+        let exists = |n: &usize| nums.contains(n);
+        if let Some(p) = snap.program.filter(exists).filter(|p| program_now != Some(*p)) {
+            self.exec(Command::Preview { slot: p })?;
+            match take {
+                Take::Cut => self.cut()?,
+                Take::Auto => self.auto()?,
+                Take::None => {}
+            }
+        }
+        if take == Take::Cut {
+            if let Some(pv) = snap.preview.filter(exists) {
+                let _ = self.exec(Command::Preview { slot: pv });
+            }
+        }
+        let layers = self.core.lock().unwrap().gfx.clone();
+        for g in &snap.graphics {
+            let Some(cur) = layers.iter().find(|l| l.layer == g.layer) else { continue };
+            let layer = g.layer;
+            let r = match &g.graphic_id {
+                None if cur.graphic_id.is_some() => self.exec(Command::GfxClear { layer }),
+                None => Ok(()),
+                Some(id) => {
+                    let mut r = Ok(());
+                    if cur.graphic_id.as_ref() != Some(id) || cur.data != g.data {
+                        r = self.exec(Command::GfxLoad { layer, graphic_id: id.clone(), data: Some(g.data.clone()) });
+                    }
+                    let playing = cur.status == GfxStatus::Playing;
+                    if r.is_ok() && g.playing && (!playing || cur.graphic_id.as_ref() != Some(id)) {
+                        r = self.exec(Command::GfxPlay { layer, delta: None, goto: None, skip_animation: None });
+                    } else if r.is_ok() && !g.playing && playing {
+                        r = self.exec(Command::GfxStop { layer, skip_animation: None });
+                    }
+                    r
+                }
+            };
+            if let Err(e) = r {
+                tracing::warn!("snapshot {number}, graphics layer {layer}: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    // ── macros ──────────────────────────────────────────────────────────
+
+    /// Runs a macro's steps in order, each after its pause. A step that runs
+    /// another macro hands over to it; StopMacro or a new macro ends this one.
+    fn run_macro(&self, number: usize) -> Result<()> {
+        let (m, epoch) = {
+            let mut c = self.core.lock().unwrap();
+            if c.recording.is_some() {
+                bail!("a macro is being recorded");
+            }
+            let m = c.macros.get(&number).cloned().ok_or_else(|| anyhow!("no macro {number}"))?;
+            c.macro_epoch += 1;
+            c.running_macro = Some((number, 0));
+            (m, c.macro_epoch)
+        };
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let current = |mx: &Mixer| mx.core.lock().unwrap().macro_epoch == epoch;
+            for (i, step) in m.steps.iter().enumerate() {
+                let until = Instant::now() + Duration::from_millis(step.delay_ms);
+                loop {
+                    let Some(mx) = me.upgrade() else { return };
+                    if !current(&mx) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    drop(mx);
+                    std::thread::sleep((until - now).min(Duration::from_millis(20)));
+                }
+                let Some(mx) = me.upgrade() else { return };
+                {
+                    let mut c = mx.core.lock().unwrap();
+                    if c.macro_epoch != epoch {
+                        return;
+                    }
+                    c.running_macro = Some((number, i + 1));
+                }
+                match serde_json::from_value::<Command>(step.command.clone()) {
+                    Ok(Command::RunMacro { number: n }) if n == number => {
+                        tracing::warn!("macro {number} step {} runs itself; skipped", i + 1)
+                    }
+                    Ok(cmd) => {
+                        if matches!(cmd, Command::Program { .. } | Command::Cut | Command::Auto) {
+                            mx.core.lock().unwrap().vfa.manual(now_ms());
+                        }
+                        if let Err(e) = mx.exec(cmd) {
+                            tracing::warn!("macro {number} step {}: {e:#}", i + 1);
+                        }
+                    }
+                    Err(e) => tracing::warn!("macro {number} step {}: {e}", i + 1),
+                }
+                mx.notify();
+            }
+            if let Some(mx) = me.upgrade() {
+                {
+                    let mut c = mx.core.lock().unwrap();
+                    if c.macro_epoch == epoch {
+                        c.running_macro = None;
+                    }
+                }
+                mx.notify();
+                mx.save();
+            }
+        });
+        Ok(())
+    }
+
+    // ── shows ───────────────────────────────────────────────────────────
+
+    fn save_show(&self, name: &str) -> Result<()> {
+        let file = format!("{}.json", prod::safe_name(name)?);
+        let path = Folders::inside(&self.folders.shows, &file)?;
+        if !write_json(&path, &self.saved()) {
+            bail!("cannot write {}", path.display());
+        }
+        self.rescan_media();
+        Ok(())
+    }
+
+    /// Replaces everything with a show: inputs, mics, snapshots, macros, settings.
+    fn load_show(&self, name: &str) -> Result<()> {
+        let path = Folders::inside(&self.folders.shows, &format!("{}.json", name.trim()))?;
+        let bytes = std::fs::read(&path).with_context(|| format!("no show '{name}'"))?;
+        let saved: Saved = serde_json::from_slice(&bytes).with_context(|| format!("show '{name}' is unreadable"))?;
+        self.clear_all();
+        self.restore_from(saved);
+        Ok(())
+    }
+
+    fn clear_all(&self) {
+        {
+            let mut c = self.core.lock().unwrap();
+            c.trans_epoch += 1;
+            c.in_transition = false;
+            c.macro_epoch += 1;
+            c.running_macro = None;
+            c.recording = None;
+        }
+        let (slots, mics): (Vec<usize>, Vec<usize>) = {
+            let c = self.core.lock().unwrap();
+            (c.slot_numbers(), c.mics.iter().map(|m| m.info.mic).collect())
+        };
+        for n in slots {
+            if let Err(e) = self.remove_input(n) {
+                tracing::warn!("loading show: input {n}: {e:#}");
+            }
+        }
+        for m in mics {
+            let _ = self.remove_mic(m);
+        }
+        let mut c = self.core.lock().unwrap();
+        c.program = None;
+        c.preview = None;
+        c.failsafe = None;
+        for o in &mut c.overlays {
+            o.o.on_air = false;
+            o.level = 0.0;
+            o.epoch += 1;
+        }
+        c.snapshots.clear();
+        c.macros.clear();
+    }
+
+    // ── media stores ────────────────────────────────────────────────────
+
+    /// A still from the store, for thumbnails in the UI.
+    pub fn still_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        Folders::inside(&self.folders.stills, name).ok().filter(|p| p.is_file())
+    }
+
+    /// Reads the stills, clips and shows folders; true when something changed.
+    fn rescan_media(&self) -> bool {
+        let stills = prod::list_media(&self.folders.stills, &prod::STILL_EXT);
+        let clips = prod::list_media(&self.folders.clips, &prod::CLIP_EXT);
+        let shows: Vec<String> = prod::list_media(&self.folders.shows, &["json"])
+            .into_iter()
+            .filter_map(|f| f.name.strip_suffix(".json").map(String::from))
+            .collect();
+        let mut c = self.core.lock().unwrap();
+        let changed = c.stills != stills || c.clips != clips || c.shows != shows;
+        c.stills = stills;
+        c.clips = clips;
+        c.shows = shows;
+        changed
+    }
+
+    /// `still:<name>` and `clip:<name>` point into the stores; the spec stays
+    /// portable (shows keep the name, not the path).
+    fn media_spec(&self, spec: &str) -> Result<String> {
+        if let Some(n) = spec.strip_prefix("still:") {
+            let p = Folders::inside(&self.folders.stills, n)?;
+            if !p.exists() {
+                bail!("still '{n}' is not in the store");
+            }
+            return Ok(format!("image:{}", p.display()));
+        }
+        if let Some(n) = spec.strip_prefix("clip:") {
+            let p = Folders::inside(&self.folders.clips, n)?;
+            if !p.exists() {
+                bail!("clip '{n}' is not in the store");
+            }
+            return Ok(format!("file:{}", p.display()));
+        }
+        Ok(spec.to_string())
+    }
+
+    /// One frame of an input, the programme or the preview as PNG into the stills store.
+    fn capture_still(&self, source: StillSource, name: Option<String>) -> Result<()> {
+        let (channel, label) = {
+            let c = self.core.lock().unwrap();
+            let slot = |n: usize| -> Result<(String, String)> {
+                let i = c.si(n)?;
+                if c.slots[i].info.status != SlotStatus::Running {
+                    bail!("input {n} has no picture");
+                }
+                Ok((format!("in{n}"), c.slots[i].info.name.clone()))
+            };
+            match &source {
+                StillSource::Slot(n) => slot(*n)?,
+                StillSource::Named(s) => match s.as_str() {
+                    "program" | "programme" | "pgm" => ("pgm".to_string(), "Programme".to_string()),
+                    "preview" | "pvw" => slot(c.preview.ok_or_else(|| anyhow!("nothing on preview"))?)?,
+                    other => bail!("unknown still source '{other}': an input number, program or preview"),
+                },
+            }
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let base = prod::safe_name(&label).unwrap_or_else(|_| "Still".into());
+        let file = prod::still_name(name.as_deref(), &base, secs)?;
+        let path = Folders::inside(&self.folders.stills, &file)?;
+        let launch = format!(
+            "intervideosrc channel={channel} num-buffers=1 ! {} ! videoconvert ! pngenc ! filesink location={}",
+            self.format.caps(VIDEO_FORMAT),
+            specs::q(&path.to_string_lossy())
+        );
+        let p = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        p.set_state(gst::State::Playing).context("still capture refused to start")?;
+        let msg = p.bus().and_then(|b| {
+            b.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error])
+        });
+        let _ = p.set_state(gst::State::Null);
+        match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Eos(_)) => {}
+            Some(gst::MessageView::Error(e)) => bail!("still capture: {}", e.error()),
+            _ => bail!("still capture timed out"),
+        }
+        self.rescan_media();
+        Ok(())
+    }
+
+    /// Key colour from the overlay's source: the average of a small patch
+    /// around (x, y), each 0..1. Switches the keyer to chroma.
+    fn pick_key_color(&self, index: usize, x: f64, y: f64) -> Result<()> {
+        let i = overlay_idx(index)?;
+        let slot = self.core.lock().unwrap().overlays[i].o.slot.ok_or_else(|| anyhow!("overlay {index} has no source"))?;
+        let (w, h) = (self.format.width, self.format.height);
+        let launch = format!(
+            "intervideosrc channel=in{slot} num-buffers=1 ! {} ! videoconvert ! video/x-raw,format=RGB ! appsink name=s sync=false",
+            self.format.caps(VIDEO_FORMAT)
+        );
+        let p = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        let sink = p.by_name("s").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("appsink")?;
+        p.set_state(gst::State::Playing)?;
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5));
+        let _ = p.set_state(gst::State::Null);
+        let sample = sample.ok_or_else(|| anyhow!("no picture from input {slot}"))?;
+        let buf = sample.buffer().context("empty sample")?;
+        let map = buf.map_readable()?;
+        let data = map.as_slice();
+        // RGB rows are padded to a multiple of 4 bytes.
+        let stride = (w as usize * 3).div_ceil(4) * 4;
+        let (cx, cy) = ((x.clamp(0.0, 1.0) * (w - 1) as f64) as i32, (y.clamp(0.0, 1.0) * (h - 1) as f64) as i32);
+        let mut sum = [0u64; 3];
+        let mut n = 0u64;
+        for py in (cy - 4).max(0)..=(cy + 4).min(h - 1) {
+            for px in (cx - 4).max(0)..=(cx + 4).min(w - 1) {
+                let o = py as usize * stride + px as usize * 3;
+                if let Some(rgb) = data.get(o..o + 3) {
+                    for c in 0..3 {
+                        sum[c] += rgb[c] as u64;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            bail!("point outside the picture");
+        }
+        let color = sum.map(|v| (v / n) as u8);
+        let mut c = self.core.lock().unwrap();
+        let nums = c.slot_numbers();
+        let o = &mut c.overlays[i];
+        o.o.keyer.color = color;
+        o.o.keyer.mode = keyer::KeyMode::Chroma;
+        let snap = OverlayRt { o: o.o.clone(), level: o.level, epoch: o.epoch };
+        drop(c);
+        self.apply_overlay(&nums, &snap);
+        Ok(())
+    }
+
+    // ── instant replay ──────────────────────────────────────────────────
+
+    /// One recorder per replay camera, each into its ring.
+    fn start_replay_recorders(&self) {
+        let (cams, keep_ms) = {
+            let c = self.core.lock().unwrap();
+            (c.replay.cameras.clone(), c.replay.buffer_s * 1000)
+        };
+        let old: Vec<Runner> = std::mem::take(&mut *self.replay_recs.lock().unwrap()).into_values().collect();
+        for r in old {
+            r.stop();
+        }
+        self.replay_rings.lock().unwrap().retain(|n, _| cams.contains(n));
+        // A keyframe every 10 frames: a replay can start within 0.2 s of its mark.
+        let Ok(enc) = specs::h264_gop(&has, 20000, 10) else {
+            tracing::error!("replay: no H.264 encoder");
+            return;
+        };
+        for n in cams {
+            let launch = format!(
+                "intervideosrc channel=in{n} ! {} ! queue ! videoconvert ! {enc} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=rs sync=false",
+                self.format.caps(VIDEO_FORMAT)
+            );
+            let runner = match Runner::start(&launch, false, false, move |ev| {
+                if let Event::Error(e) = ev {
+                    tracing::error!("replay recorder {n}: {e}");
+                }
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("replay recorder {n}: {e:#}");
+                    continue;
+                }
+            };
+            if let Some(sink) = runner.pipeline.by_name("rs").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) {
+                let rings = self.replay_rings.clone();
+                sink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(move |s| {
+                            let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                            if let Some(buf) = sample.buffer() {
+                                if let Ok(map) = buf.map_readable() {
+                                    let f = crate::replay::Frame {
+                                        at_ms: now_ms(),
+                                        pts: buf.pts().map(|t| t.nseconds()).unwrap_or(0),
+                                        duration: buf.duration().map(|t| t.nseconds()).unwrap_or(20_000_000),
+                                        key: !buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                                        data: Bytes::copy_from_slice(map.as_slice()),
+                                    };
+                                    rings.lock().unwrap().entry(n).or_default().push(f, keep_ms);
+                                }
+                            }
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+            }
+            self.replay_recs.lock().unwrap().insert(n, runner);
+        }
+    }
+
+    /// Camera and stretch for a replay: the marks, or the last seconds.
+    fn replay_range(&self, camera: Option<usize>, seconds: Option<f64>, speed: Option<f64>) -> Result<(usize, u64, u64, f64)> {
+        let c = self.core.lock().unwrap();
+        let r = &c.replay;
+        let cam = camera.or_else(|| r.cameras.first().copied()).ok_or_else(|| anyhow!("no replay camera set"))?;
+        if !r.cameras.contains(&cam) {
+            bail!("input {cam} is not recorded for replay");
+        }
+        let now = now_ms();
+        let (from, to) = match (seconds, r.mark_in) {
+            (Some(s), _) => (now.saturating_sub((s.clamp(0.5, 600.0) * 1000.0) as u64), now),
+            (None, Some(i)) => (i, r.mark_out.unwrap_or(now)),
+            (None, None) => (now.saturating_sub(10_000), now),
+        };
+        Ok((cam, from, to, speed.unwrap_or(r.speed).clamp(0.1, 2.0)))
+    }
+
+    /// Starts the next queued replay on the replay input.
+    fn replay_next(&self) -> Result<()> {
+        let slot = {
+            let mut c = self.core.lock().unwrap();
+            let s = c.replay.slot.ok_or_else(|| anyhow!("choose the input that plays replays"))?;
+            c.si(s)?;
+            c.replay.playing = true;
+            s
+        };
+        self.set_input(slot, Some("replay".into()), None)
+    }
+
+    /// Pushes a replay's frames into the replay input, stretched for slow motion.
+    fn feed_replay(&self, r: &Runner, next: Option<(Vec<crate::replay::Frame>, f64)>) {
+        let Some(src) = r.pipeline.by_name("rsrc").and_then(|e| e.downcast::<gst_app::AppSrc>().ok()) else { return };
+        let Some((frames, speed)) = next else {
+            let _ = src.end_of_stream();
+            return;
+        };
+        std::thread::spawn(move || {
+            for (f, (pts, dur)) in frames.iter().zip(crate::replay::restamp(&frames, speed)) {
+                let mut buf = gst::Buffer::from_slice(f.data.clone());
+                {
+                    let b = buf.get_mut().unwrap();
+                    b.set_pts(gst::ClockTime::from_nseconds(pts));
+                    b.set_duration(gst::ClockTime::from_nseconds(dur.max(1)));
+                    if !f.key {
+                        b.set_flags(gst::BufferFlags::DELTA_UNIT);
+                    }
+                }
+                if src.push_buffer(buf).is_err() {
+                    return;
+                }
+            }
+            let _ = src.end_of_stream();
+        });
+    }
+
+    /// A replay reached its end: the next of a reel, or stand on the last frame.
+    fn replay_ended(&self, slot: usize, epoch: u64) {
+        {
+            let c = self.core.lock().unwrap();
+            if c.si(slot).ok().map(|i| c.slots[i].epoch) != Some(epoch) {
+                return;
+            }
+        }
+        if !self.replay_queue.lock().unwrap().is_empty() {
+            let _ = self.replay_next();
+        } else {
+            self.core.lock().unwrap().replay.playing = false;
+        }
+        self.notify();
+    }
+
+    // ── aux buses ───────────────────────────────────────────────────────
+
+    /// (Re)starts aux bus `index` on its current source.
+    fn start_aux(&self, index: usize) {
+        let src = {
+            let c = self.core.lock().unwrap();
+            let Some(a) = c.aux.get(index - 1) else { return };
+            a.source.clone()
+        };
+        let still_uri = match &src {
+            crate::buses::AuxSource::Still { name } => self
+                .still_path(name)
+                .and_then(|p| gst::glib::filename_to_uri(&p, None).ok())
+                .map(|u| u.to_string()),
+            _ => None,
+        };
+        let src = match (&src, &still_uri) {
+            // A still that is gone: black rather than nothing.
+            (crate::buses::AuxSource::Still { .. }, None) => crate::buses::AuxSource::Black,
+            _ => src,
+        };
+        let launch = crate::buses::launch(index, &src, &self.format.caps(VIDEO_FORMAT), still_uri.as_deref());
+        let old = self.aux_runners.lock().unwrap()[index - 1].take();
+        if let Some(r) = old {
+            r.stop();
+        }
+        match Runner::start(&launch, false, false, move |ev| {
+            if let Event::Error(e) = ev {
+                tracing::error!("aux {index}: {e}");
+            }
+        }) {
+            Ok(r) => self.aux_runners.lock().unwrap()[index - 1] = Some(r),
+            Err(e) => tracing::error!("aux {index}: {e:#}"),
+        }
+    }
+
+    /// Outputs on a muted aux bus send silence.
+    fn apply_aux_mute(&self) {
+        let c = self.core.lock().unwrap();
+        for o in &c.outputs {
+            let muted = match &o.route {
+                crate::buses::Route::Aux(i) => c.aux.get(i - 1).is_some_and(|a| a.muted),
+                _ => false,
+            };
+            if let Some(v) = o.tap.as_ref().and_then(|t| t.by_name("tapvol")) {
+                v.set_property("volume", if muted { 0.0f64 } else { 1.0 });
+            }
+        }
+    }
+
+    // ── stinger ─────────────────────────────────────────────────────────
+
+    /// Loads the stinger clip and stands it on its first frame (or drops it).
+    fn prepare_stinger(&self, st: Option<crate::state::Stinger>) -> Result<()> {
+        if let Some(old) = self.stinger.lock().unwrap().take() {
+            old.stop();
+        }
+        let Some(st) = st else { return Ok(()) };
+        let spec = self.media_spec(&st.clip)?;
+        let path = spec.strip_prefix("file:").ok_or_else(|| anyhow!("a stinger is a clip: clip:<name> or file:<path>"))?;
+        let uri = gst::glib::filename_to_uri(path, None)?.to_string();
+        // Video with its alpha into the stinger channel; its sound is not used.
+        let launch = format!(
+            "uridecodebin3 uri={} name=d d. ! videoconvert ! videoscale ! videorate ! {} ! queue ! intervideosink channel=stinger async=false",
+            specs::q(&uri),
+            self.format.caps("AYUV")
+        );
+        let pipeline = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+        let me = self.me.clone();
+        // End of the stinger: hide it, back to the start for the next one.
+        on_video_eos(&pipeline, "stinger", move || {
+            if let Some(m) = me.upgrade() {
+                m.stinger_done();
+            }
+        });
+        let runner = Runner::start_media(
+            pipeline,
+            false,
+            |ev| {
+                if let Event::Error(e) = ev {
+                    tracing::error!("stinger: {e}");
+                }
+            },
+            || EosAction::Hold,
+        )?;
+        let _ = runner.pipeline.set_state(gst::State::Paused);
+        let _ = runner.pipeline.state(gst::ClockTime::from_seconds(3));
+        *self.stinger.lock().unwrap() = Some(runner);
+        Ok(())
+    }
+
+    /// AUTO with a stinger: it plays over everything, the programme cuts
+    /// underneath at the cut point.
+    fn run_stinger(&self) -> Result<()> {
+        let (pipeline, cut_ms, epoch) = {
+            let mut c = self.core.lock().unwrap();
+            if c.in_transition {
+                return Ok(());
+            }
+            let Some(st) = c.transition.stinger.clone() else {
+                drop(c);
+                return self.cut();
+            };
+            let g = self.stinger.lock().unwrap();
+            let Some(r) = g.as_ref() else {
+                drop(g);
+                drop(c);
+                tracing::warn!("stinger not ready, cutting");
+                return self.cut();
+            };
+            c.trans_epoch += 1;
+            c.in_transition = true;
+            (r.pipeline.clone(), st.cut_ms, c.trans_epoch)
+        };
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::full(self.format.width, self.format.height), Z_STINGER);
+        pipeline.set_state(gst::State::Playing)?;
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(cut_ms));
+            let Some(m) = me.upgrade() else { return };
+            {
+                let c = m.core.lock().unwrap();
+                if c.trans_epoch != epoch {
+                    return;
+                }
+            }
+            m.finish_transition(epoch);
+        });
+        self.notify();
+        Ok(())
+    }
+
+    fn stinger_done(&self) {
+        self.set_pad(&self.gfx, GFX_STINGER, Pad::HIDDEN, Z_STINGER);
+        if let Some(r) = self.stinger.lock().unwrap().as_ref() {
+            seek_media(&r.pipeline, 0, false);
+        }
+        self.notify();
+    }
+
+    // ── media player ────────────────────────────────────────────────────
+
+    /// End of a clip or its out point: loop, next item, or stand still.
+    fn player_end(&self, slot: usize, epoch: u64) -> EosAction {
+        let mut c = self.core.lock().unwrap();
+        let Ok(i) = c.si(slot) else { return EosAction::End };
+        if c.slots[i].epoch != epoch {
+            return EosAction::End;
+        }
+        let Some(p) = c.slots[i].info.player.clone() else { return EosAction::End };
+        match player::at_end(&p) {
+            player::End::Loop => EosAction::Seek(p.start_ms()),
+            player::End::Next(n) => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    if let Some(m) = me.upgrade() {
+                        let _ = m.start_item(slot, n, true);
+                        m.notify();
+                    }
+                });
+                EosAction::Hold
+            }
+            player::End::Hold => {
+                if let Some(pl) = c.slots[i].info.player.as_mut() {
+                    pl.playing = false;
+                    pl.ended = true;
+                }
+                if let Some(r) = &c.slots[i].runner {
+                    let _ = r.pipeline.set_state(gst::State::Paused);
+                }
+                if let Some(t) = p.end_cut_to.filter(|t| *t != slot && c.si(*t).is_ok()) {
+                    if c.program == Some(slot) && !c.in_transition {
+                        c.trans_epoch += 1;
+                        c.preview = Some(slot);
+                        c.program = Some(t);
+                        self.apply_program(&c);
+                        self.apply_preview(&c);
+                        self.apply_audio(&c);
+                    }
+                }
+                drop(c);
+                self.notify();
+                EosAction::Hold
+            }
+        }
+    }
+
+    /// Starts playlist item `index` on the input, playing or cued.
+    fn start_item(&self, slot: usize, index: usize, play: bool) -> Result<()> {
+        let (spec, old) = {
+            let mut c = self.core.lock().unwrap();
+            let i = c.si(slot)?;
+            let s = &mut c.slots[i];
+            let p = s.info.player.as_mut().ok_or_else(|| anyhow!("input {slot} has no player"))?;
+            let spec = p.items.get(index).cloned().ok_or_else(|| anyhow!("no item {}", index + 1))?;
+            p.index = index;
+            p.playing = play;
+            p.ended = false;
+            p.position_ms = 0;
+            p.duration_ms = None;
+            s.epoch += 1;
+            s.info.spec = Some(spec.clone());
+            s.info.status = SlotStatus::Starting;
+            s.info.error = None;
+            (spec, s.runner.take())
+        };
+        if let Some(r) = old {
+            r.stop();
+        }
+        self.start_input(slot, &spec, None);
+        Ok(())
+    }
+
+    fn transport(&self, slot: usize, action: player::Action, position_ms: Option<u64>) -> Result<()> {
+        use player::Action as A;
+        let (pipeline, p) = {
+            let c = self.core.lock().unwrap();
+            let i = c.si(slot)?;
+            let p = c.slots[i].info.player.clone().ok_or_else(|| anyhow!("input {slot} plays no clip"))?;
+            (c.slots[i].runner.as_ref().map(|r| r.pipeline.clone()), p)
+        };
+
+        let set = |playing: bool, ended: bool| {
+            let mut c = self.core.lock().unwrap();
+            if let Ok(i) = c.si(slot) {
+                if let Some(pl) = c.slots[i].info.player.as_mut() {
+                    pl.playing = playing;
+                    pl.ended = ended;
+                }
+            }
+        };
+        let action = match action {
+            A::Item => bail!("item: use the transport command with an index"),
+            A::Toggle if p.playing => A::Pause,
+            A::Toggle => A::Play,
+            a => a,
+        };
+        match action {
+            A::Next | A::Prev => {
+                let n = player::step(&p, action == A::Next).ok_or_else(|| anyhow!("no {} item", if action == A::Next { "next" } else { "previous" }))?;
+                return self.start_item(slot, n, p.playing);
+            }
+            _ => {}
+        }
+        let pl = pipeline.ok_or_else(|| anyhow!("input {slot} is not running"))?;
+        match action {
+            A::Play => {
+                if p.ended {
+                    seek_media(&pl, p.start_ms(), true);
+                } else {
+                    pl.set_state(gst::State::Playing)?;
+                }
+                set(true, false);
+            }
+            A::Pause => {
+                pl.set_state(gst::State::Paused)?;
+                set(false, p.ended);
+            }
+            A::Cue => {
+                seek_media(&pl, p.start_ms(), false);
+                set(false, false);
+            }
+            A::Restart => {
+                seek_media(&pl, p.start_ms(), true);
+                set(true, false);
+            }
+            A::Seek => {
+                let ms = position_ms.ok_or_else(|| anyhow!("seek needs positionMs"))?;
+                seek_media(&pl, ms, p.playing);
+                set(p.playing, false);
+            }
+            A::Toggle | A::Next | A::Prev | A::Item => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Every 50 ms: clips that play when their input goes on air; four times
+    /// a second: positions, and the out point.
+    fn watch_players(&self) {
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let mut last_program: Option<usize> = None;
+            let mut tick = 0u64;
+            let mut last_look: Option<crate::triggers::Look> = None;
+            let mut fired: BTreeMap<usize, Instant> = BTreeMap::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                tick += 1;
+                let Some(m) = me.upgrade() else { return };
+                // Triggers: what changed since the last look.
+                let (look, triggers) = {
+                    let c = m.core.lock().unwrap();
+                    let t = c.timer.state();
+                    (
+                        crate::triggers::Look {
+                            program: c.program,
+                            preview: c.preview,
+                            ended: c.slots.iter().filter(|s| s.info.player.as_ref().is_some_and(|p| p.ended)).map(|s| s.info.slot).collect(),
+                            overlays: c.overlays.iter().filter(|o| o.o.on_air).map(|o| o.o.index).collect(),
+                            ftb: c.ftb,
+                            timer_over: t.countdown_ms.is_some_and(|cd| t.elapsed_ms >= cd),
+                        },
+                        c.triggers.clone(),
+                    )
+                };
+                if let Some(prev) = &last_look {
+                    for e in crate::triggers::events(prev, &look) {
+                        for n in crate::triggers::macros_for(&triggers, &e) {
+                            // A trigger that sets off itself through its macro would spin: twice a second at most.
+                            if fired.get(&n).is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                                continue;
+                            }
+                            fired.insert(n, Instant::now());
+                            match m.run_macro(n) {
+                                Ok(()) => tracing::info!("trigger {:?} {:?}: macro {n}", e.kind, e.input),
+                                Err(err) => tracing::warn!("trigger {:?}: macro {n}: {err:#}", e.kind),
+                            }
+                        }
+                    }
+                }
+                last_look = Some(look);
+                let program = m.core.lock().unwrap().program;
+                if program != last_program {
+                    let auto = |slot: Option<usize>| {
+                        let c = m.core.lock().unwrap();
+                        slot.and_then(|n| c.si(n).ok().and_then(|i| c.slots[i].info.player.as_ref().map(|p| (n, p.play_on_program))))
+                    };
+                    if let Some((n, true)) = auto(last_program) {
+                        let _ = m.transport(n, player::Action::Cue, None);
+                    }
+                    if let Some((n, true)) = auto(program) {
+                        let _ = m.transport(n, player::Action::Restart, None);
+                    }
+                    last_program = program;
+                    m.notify();
+                }
+                if tick % 5 != 0 {
+                    continue;
+                }
+                let running: Vec<(usize, u64, gst::Pipeline)> = {
+                    let c = m.core.lock().unwrap();
+                    c.slots
+                        .iter()
+                        .filter(|s| s.info.player.is_some())
+                        .filter_map(|s| s.runner.as_ref().map(|r| (s.info.slot, s.epoch, r.pipeline.clone())))
+                        .collect()
+                };
+                let mut any_playing = false;
+                for (slot, epoch, pl) in running {
+                    let pos = pl.query_position::<gst::ClockTime>().map(|t| t.mseconds());
+                    let dur = pl.query_duration::<gst::ClockTime>().map(|t| t.mseconds());
+                    let past_out = {
+                        let mut c = m.core.lock().unwrap();
+                        let Ok(i) = c.si(slot) else { continue };
+                        let Some(p) = c.slots[i].info.player.as_mut() else { continue };
+                        if let Some(v) = pos {
+                            p.position_ms = v;
+                        }
+                        if dur.is_some() {
+                            p.duration_ms = dur;
+                        }
+                        any_playing |= p.playing;
+                        p.playing && pos.is_some_and(|v| p.past_out(v))
+                    };
+                    if past_out {
+                        if let EosAction::Seek(ms) = m.player_end(slot, epoch) {
+                            seek_media(&pl, ms, true);
+                        }
+                    }
+                }
+                if any_playing {
+                    m.notify();
+                }
+            }
+        });
+    }
+
+    // ── fail-safe, multiview timer ──────────────────────────────────────
+
+    /// The programme source failed: put the fail-safe input on air at once.
+    fn failsafe_take(&self, c: &mut Core, failed: usize) {
+        let Some(fs) = c.failsafe else { return };
+        if c.program != Some(failed) || fs == failed || c.si(fs).is_err() {
+            return;
+        }
+        tracing::warn!("input {failed} failed on air: fail-safe to input {fs}");
+        c.trans_epoch += 1;
+        c.in_transition = false;
+        c.tbar = if c.tbar_inverted { 1.0 } else { 0.0 };
+        c.preview = Some(failed);
+        c.program = Some(fs);
+        self.apply_program(c);
+        self.apply_preview(c);
+        self.apply_audio(c);
+    }
+
+    /// Notes every frame an input pipeline hands to the mixer.
+    fn watch_frames(&self, r: &Runner, slot: usize) {
+        let channel = format!("in{slot}");
+        let sink = r.pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+            e.factory().is_some_and(|f| f.name() == "intervideosink") && e.property::<String>("channel") == channel
+        });
+        let Some(pad) = sink.and_then(|e| e.static_pad("sink")) else { return };
+        let last = self.last_frame.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if let Ok(mut m) = last.try_lock() {
+                m.insert(slot, Instant::now());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    /// Programme source without a picture for two seconds: fail-safe.
+    fn check_stall(&self) {
+        let mut c = self.core.lock().unwrap();
+        let Some(p) = c.program else { return };
+        let Ok(i) = c.si(p) else { return };
+        if c.slots[i].info.spec.is_none() || c.failsafe.is_none() {
+            return;
+        }
+        let stalled = self.last_frame.lock().unwrap().get(&p).is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+        if stalled {
+            self.failsafe_take(&mut c, p);
+            drop(c);
+            self.notify();
+        }
+    }
+
+    /// The timer line under the clock; empty while the timer is unused.
+    fn show_timer(&self, _text: &str) {
+        let st = self.core.lock().unwrap().timer.state();
+        let text = if st.running || st.elapsed_ms > 0 || st.countdown_ms.is_some() { st.text } else { String::new() };
+        if let Some(e) = self.main.by_name("mvtimer") {
+            e.set_property("text", &text);
+        }
+    }
+}
+
+/// Calls `f` (on a thread of its own) whenever the picture of a pipeline ends:
+/// end-of-stream reaching its inter video sink on `channel`.
+fn on_video_eos(pipeline: &gst::Pipeline, channel: &str, f: impl Fn() + Send + Sync + 'static) {
+    let sink = pipeline.iterate_recurse().into_iter().flatten().find(|e| {
+        e.factory().is_some_and(|fa| fa.name() == "intervideosink") && e.property::<String>("channel") == channel
+    });
+    let Some(pad) = sink.and_then(|e| e.static_pad("sink")) else { return };
+    let f = Arc::new(f);
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(e)) = &info.data {
+            if e.type_() == gst::EventType::Eos {
+                let f = f.clone();
+                std::thread::spawn(move || f());
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Writes JSON next to the target and renames it into place.
+fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> bool {
+    let Ok(json) = serde_json::to_vec_pretty(value) else { return false };
+    let tmp = path.with_extension("json.tmp");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 /// Runs `step(eased_k, last)` every tick for `duration_ms`; stops early when

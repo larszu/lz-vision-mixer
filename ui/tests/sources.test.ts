@@ -60,6 +60,7 @@ describe('source specs', () => {
       udp: 'udp://0.0.0.0:5000',
       http: 'https://cdn/x.m3u8',
       whep: 'whep:https://s/whep',
+      web: 'web:https://example.org/scores',
       st2110: 'st2110:/a.sdp',
       file: 'file:/a b/c.mp4',
       image: 'image:/c.png',
@@ -92,5 +93,14 @@ describe('source specs', () => {
     expect(initialValues('device', 'avf:0')).toEqual({ device: 'avf:0' })
     expect(buildSpec('test', initialValues('test'))).toBe('test:smpte')
     expect(buildSpec('srtListener', initialValues('srtListener'))).toBe('srt://0.0.0.0:9000?mode=listener')
+  })
+})
+
+describe('web page source', () => {
+  it('builds and reads web: specs', async () => {
+    const { buildSpec, parseSpec } = await import('../src/sources')
+    expect(buildSpec('web', { url: 'example.org/x' })).toBe('web:https://example.org/x')
+    expect(buildSpec('web', { url: 'ftp://x' })).toBeNull()
+    expect(parseSpec('web:https://a.b/c')).toEqual({ kind: 'web', values: { url: 'https://a.b/c' } })
   })
 })

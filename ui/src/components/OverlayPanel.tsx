@@ -2,6 +2,7 @@ import { send } from '../client'
 import { RECT_PRESETS, sameRect } from '../helpers'
 import { overlayTransitionLabels, t } from '../i18n'
 import { OVERLAY_TRANSITIONS, type Overlay, type OverlayTransition, type Rect, type State } from '../types'
+import { KeyerEditor } from './KeyerEditor'
 import { NumberField, Panel } from './ui'
 
 function OverlayRow({ o, state }: { o: Overlay; state: State }) {
@@ -102,6 +103,7 @@ function OverlayRow({ o, state }: { o: Overlay; state: State }) {
           </div>
         </div>
       </div>
+      <KeyerEditor o={o} state={state} />
     </div>
   )
 }

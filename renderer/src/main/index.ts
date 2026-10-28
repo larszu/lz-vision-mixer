@@ -4,7 +4,7 @@
 // streams their pictures as raw BGRA frames to the engine's frame ports. See docs/api.md,
 // "Renderer protocol".
 
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from 'electron'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { handleScheme, registerScheme, STATUS_URL } from './assets'
@@ -13,8 +13,9 @@ import { calibratePixelFormat } from './calibrate'
 import { parseArgs } from './cli'
 import { EngineLink } from './engineLink'
 import { Layer } from './layer'
+import { WebInput } from './webInput'
 import { scanLibrary, type LibraryEntry } from './library'
-import { layerMessage, libraryMessage, type EngineMessage, type HelloMessage } from './protocol'
+import { displayUrl, layerMessage, libraryMessage, type EngineMessage, type HelloMessage } from './protocol'
 import type { Format, LayerState } from './types'
 
 const opts = parseArgs(process.argv.slice(1))
@@ -50,6 +51,12 @@ function main(): void {
   let statusWin: BrowserWindow | null = null
   let tray: Tray | null = null
   let quitting = false
+  // Screen outputs of the engine, and the full-screen windows showing them.
+  let displays: string[] = []
+  const displayWins = new Map<string, BrowserWindow>()
+  // Web pages the engine uses as inputs, by input number.
+  const webInputs = new Map<number, WebInput>()
+  const de = () => app.getLocale().startsWith('de')
 
   const engineHost = (() => {
     try {
@@ -68,6 +75,9 @@ function main(): void {
     onClose() {
       log('engine connection closed, retrying')
       for (const l of layers) l.sink.setTarget(null, null)
+      // The engine sends its web inputs again when it is back.
+      for (const w of webInputs.values()) w.destroy()
+      webInputs.clear()
       pushStatus()
     },
     onMessage: (msg) => void handle(msg),
@@ -117,6 +127,24 @@ function main(): void {
   async function handle(msg: EngineMessage): Promise<void> {
     if (msg.type === 'hello') return applyHello(msg)
     if (msg.type === 'rescan') return rescan()
+    if (msg.type === 'web') {
+      if (!format) return log(`web input ${msg.slot} before hello, ignored`)
+      const w = webInputs.get(msg.slot)
+      if (w) w.update(msg.url, msg.port, engineHost)
+      else webInputs.set(msg.slot, new WebInput(msg.slot, msg.url, msg.port, engineHost, format, pixelFormat, log))
+      return
+    }
+    if (msg.type === 'webStop') {
+      webInputs.get(msg.slot)?.destroy()
+      webInputs.delete(msg.slot)
+      return
+    }
+    if (msg.type === 'displays') {
+      displays = msg.names
+      for (const [name, win] of displayWins) if (!displays.includes(name)) win.close()
+      buildTrayMenu()
+      return
+    }
     const layer = layers[msg.layer - 1]
     if (!layer) return log(`command for layer ${msg.layer} before hello, ignored`)
     switch (msg.type) {
@@ -226,18 +254,65 @@ function main(): void {
     if (statusWin && !statusWin.isDestroyed() && statusWin.isVisible() && layers.length) pushStatus()
   }, 1000)
 
+  /** Opens a screen output full screen on one display (also one behind a DisplayLink adapter). */
+  function openDisplay(name: string, display: Electron.Display): void {
+    displayWins.get(name)?.close()
+    const b = display.bounds
+    const win = new BrowserWindow({
+      x: b.x,
+      y: b.y,
+      width: b.width,
+      height: b.height,
+      frame: false,
+      backgroundColor: '#000000',
+      title: `${name} · LZ Vision Mixer`,
+      webPreferences: { contextIsolation: true, sandbox: true },
+    })
+    win.setFullScreen(true)
+    win.on('closed', () => {
+      if (displayWins.get(name) === win) displayWins.delete(name)
+      buildTrayMenu()
+    })
+    void win.loadURL(displayUrl(opts.engine, name))
+    displayWins.set(name, win)
+    buildTrayMenu()
+  }
+
+  function buildTrayMenu(): void {
+    if (!tray) return
+    const screens = screen.getAllDisplays()
+    const screenLabel = (d: Electron.Display, i: number) => `${i + 1}: ${d.label || `${d.size.width}×${d.size.height}`}`
+    const outputs: Electron.MenuItemConstructorOptions[] = displays.map((name) => ({
+      label: displayWins.has(name) ? `${name} ✓` : name,
+      submenu: [
+        ...screens.map((d, i) => ({ label: screenLabel(d, i), click: () => openDisplay(name, d) })),
+        { type: 'separator' as const },
+        { label: de() ? 'Schließen' : 'Close', enabled: displayWins.has(name), click: () => displayWins.get(name)?.close() },
+      ],
+    }))
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: de() ? 'Status anzeigen' : 'Show status', click: showStatus },
+        { label: de() ? 'Grafiken neu einlesen' : 'Rescan graphics', click: () => void rescan() },
+        { type: 'separator' },
+        {
+          label: de() ? 'Bildschirm-Ausgaben' : 'Screen outputs',
+          submenu: outputs.length ? outputs : [{ label: de() ? 'Keine – im Mischer unter Ausgänge anlegen' : 'None – add one under Outputs in the mixer', enabled: false }],
+        },
+        { type: 'separator' },
+        { label: de() ? 'Beenden' : 'Quit', click: () => app.quit() },
+      ]),
+    )
+  }
+
   function createTray(): void {
     tray = new Tray(trayIcon())
     tray.setToolTip('LZ Vision Mixer Graphics')
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: app.getLocale().startsWith('de') ? 'Status anzeigen' : 'Show status', click: showStatus },
-        { label: app.getLocale().startsWith('de') ? 'Grafiken neu einlesen' : 'Rescan graphics', click: () => void rescan() },
-        { type: 'separator' },
-        { label: app.getLocale().startsWith('de') ? 'Beenden' : 'Quit', click: () => app.quit() },
-      ]),
-    )
+    buildTrayMenu()
     tray.on('click', showStatus)
+    // Screens come and go (adapters, projectors): keep the list current.
+    screen.on('display-added', buildTrayMenu)
+    screen.on('display-removed', buildTrayMenu)
   }
 
   app.on('second-instance', showStatus)
@@ -249,6 +324,7 @@ function main(): void {
     quitting = true
     link.stop()
     for (const l of layers) l.destroy()
+    for (const w of webInputs.values()) w.destroy()
   })
 
   void app.whenReady().then(async () => {

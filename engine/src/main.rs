@@ -2,18 +2,26 @@
 //! API and the web UI.
 
 mod easing;
+mod buses;
 mod devices;
 mod dsp;
 mod format;
+mod keyer;
 mod layout;
 mod mixer;
 mod osc;
 mod perf;
 mod picker;
+mod player;
+mod production;
+mod replay;
 mod runner;
 mod server;
 mod specs;
 mod strip_element;
+mod triggers;
+mod tsl;
+mod wipe;
 mod state;
 mod vfa;
 
@@ -63,6 +71,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     gstreamer::init().context("GStreamer is not installed or cannot start")?;
     strip_element::register().context("cannot register the channel strip")?;
+    keyer::register().context("cannot register the keyer")?;
+    wipe::register().context("cannot register the wipe")?;
     let format = format::Format::parse(&args.format)?;
     let config = if args.no_config {
         None
@@ -108,6 +118,7 @@ async fn main() -> Result<()> {
             Err(e) => tracing::error!("--osc {}: {e}", args.osc),
         }
     }
+    tokio::spawn(tsl::run(mixer.clone()));
     let m = mixer.clone();
     axum::serve(listener, server::router(mixer))
         .with_graceful_shutdown(async {
