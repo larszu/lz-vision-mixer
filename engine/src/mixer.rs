@@ -295,6 +295,8 @@ pub struct Mixer {
     pub displays: Mutex<BTreeMap<String, watch::Sender<Bytes>>>,
     /// Label text drawn on each multiview tile.
     labels: Mutex<BTreeMap<usize, String>>,
+    /// Web inputs: input → (URL, frame port) the graphics app renders into.
+    web: Mutex<BTreeMap<usize, (String, u16)>>,
     /// Last frame per input (or when it was started): a source that stalls
     /// without an error is caught by this, not by its bus.
     last_frame: Arc<Mutex<BTreeMap<usize, Instant>>>,
@@ -562,6 +564,7 @@ impl Mixer {
             displays: Mutex::new(BTreeMap::new()),
             labels: Mutex::new(BTreeMap::new()),
             last_frame: Arc::new(Mutex::new(BTreeMap::new())),
+            web: Mutex::new(BTreeMap::new()),
             me: me.clone(),
         });
         mixer.rescan_media();
@@ -1588,6 +1591,7 @@ impl Mixer {
         if let Some(bin) = self.slot_bins.lock().unwrap().remove(&slot) {
             self.remove_branch(bin);
         }
+        self.web_stopped(slot);
         let c = self.core.lock().unwrap();
         self.apply_tiles(&c);
         self.apply_program(&c);
@@ -1654,6 +1658,7 @@ impl Mixer {
         if let Some(r) = old {
             r.stop();
         }
+        self.web_stopped(slot);
         if let Some(spec) = spec {
             self.start_input(slot, &spec, name);
         }
@@ -1742,6 +1747,15 @@ impl Mixer {
                 }),
             (None, None) => Runner::start(&plan.launch, plan.looping, false, on_event),
         };
+        if let (Ok(r), Some(url)) = (&started, spec.strip_prefix("web:")) {
+            // The core is locked here; the port and the message to the app come from elsewhere.
+            let (me, pipeline, url) = (self.me.clone(), r.pipeline.clone(), url.to_string());
+            std::thread::spawn(move || {
+                if let Some(m) = me.upgrade() {
+                    m.web_started(&pipeline, slot, &url, epoch);
+                }
+            });
+        }
         if let (Ok(r), Some(p)) = (&started, &media) {
             // Cued: stand on the in point; playing: start from there.
             let pipeline = r.pipeline.clone();
@@ -2176,6 +2190,31 @@ impl Mixer {
         );
         self.displays.lock().unwrap().insert(name.to_string(), tx);
         self.push_displays();
+    }
+
+    /// A web input listens on a free port; the graphics app renders the page into it.
+    fn web_started(&self, pipeline: &gst::Pipeline, slot: usize, url: &str, epoch: u64) {
+        let Some(src) = pipeline.by_name("websrc") else { return };
+        let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+        let port = src.property::<i32>("current-port");
+        if port <= 0 {
+            tracing::error!("web input {slot}: no port");
+            return;
+        }
+        {
+            let c = self.core.lock().unwrap();
+            if c.si(slot).ok().map(|i| c.slots[i].epoch) != Some(epoch) {
+                return;
+            }
+        }
+        self.web.lock().unwrap().insert(slot, (url.to_string(), port as u16));
+        let _ = self.to_renderer(serde_json::json!({"type": "web", "slot": slot, "url": url, "port": port}));
+    }
+
+    fn web_stopped(&self, slot: usize) {
+        if self.web.lock().unwrap().remove(&slot).is_some() {
+            let _ = self.to_renderer(serde_json::json!({"type": "webStop", "slot": slot}));
+        }
     }
 
     /// Screen outputs for the graphics app, which can open them full screen on a chosen display.
@@ -2830,6 +2869,7 @@ impl Mixer {
         });
         let _ = tx.send(hello.to_string());
         let _ = tx.send(self.displays_message());
+
         let id = {
             let mut c = self.core.lock().unwrap();
             c.renderer_epoch += 1;
@@ -2837,6 +2877,22 @@ impl Mixer {
             c.renderer = Some((id, tx));
             id
         };
+        // Web inputs start again with a fresh port: the server source does not
+        // notice that the old app went away, and serves one connection only.
+        let web: Vec<(usize, String)> = {
+            let c = self.core.lock().unwrap();
+            c.slots.iter().filter_map(|s| s.info.spec.clone().filter(|sp| sp.starts_with("web:")).map(|sp| (s.info.slot, sp))).collect()
+        };
+        if !web.is_empty() {
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                let Some(m) = me.upgrade() else { return };
+                for (slot, spec) in web {
+                    let _ = m.set_input(slot, Some(spec), None);
+                }
+                m.notify();
+            });
+        }
         self.notify();
         id
     }

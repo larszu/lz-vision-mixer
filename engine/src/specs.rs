@@ -169,6 +169,24 @@ pub fn input(spec: &str, f: &Format, slot: usize, has: impl Fn(&str) -> bool) ->
                 "WebRTC".into(),
             )
         }
+        "web" => {
+            // A web page, rendered by the graphics app and streamed back as raw BGRA over TCP.
+            if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+                bail!("web:<http(s) URL>");
+            }
+            // Pages paint only when they change: no clock sync, the newest picture counts
+            // (stamped at the frame rate, slow pages would otherwise be dropped as late).
+            let v = v.replace("async=false", "async=false sync=false");
+            plan(
+                format!(
+                    "tcpserversrc name=websrc host=127.0.0.1 port=0 ! rawvideoparse format=bgra width={} height={} framerate={}/{} ! {v} {}",
+                    f.width, f.height, f.fps_n, f.fps_d, silence(slot)
+                ),
+                false,
+                true,
+                rest.split("//").nth(1).unwrap_or(rest).split(['/', '?']).next().unwrap_or(rest).to_string(),
+            )
+        }
         "folder" => {
             // Newest still image in a folder; the mixer reloads when a newer one arrives.
             let Some(img) = newest_image(std::path::Path::new(rest)) else {
@@ -637,6 +655,17 @@ mod tests {
         }
         assert!(iso(dir.to_str().unwrap(), &[], &f, all, "a", 1).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn web_pages_come_back_from_the_graphics_app() {
+        let f = Format::parse("720p50").unwrap();
+        let p = input("web:https://example.org/scores?x=1", &f, 5, all).unwrap();
+        assert!(p.launch.contains("tcpserversrc name=websrc") && p.launch.contains("width=1280") && p.launch.contains("channel=in5"));
+        assert!(p.launch.contains("channel=in5 async=false sync=false"));
+        assert_eq!(p.name, "example.org");
+        assert!(p.retry);
+        assert!(input("web:file:///etc/passwd", &f, 5, all).is_err());
     }
 
     #[test]

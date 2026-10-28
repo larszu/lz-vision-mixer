@@ -15,6 +15,7 @@ export type SourceKindId =
   | 'udp'
   | 'http'
   | 'whep'
+  | 'web'
   | 'st2110'
   | 'file'
   | 'image'
@@ -57,6 +58,7 @@ export const SOURCE_KINDS: SourceKind[] = [
   { id: 'rtsp', group: 'network', label: 'RTSP', hint: 'IP cameras and RTSP servers', defaults: { url: '' } },
   { id: 'udp', group: 'network', label: 'UDP MPEG-TS', hint: 'Transport stream on a UDP port, also multicast', defaults: { host: '0.0.0.0', port: '5000' } },
   { id: 'http', group: 'network', label: 'HLS / DASH URL', hint: 'http(s) stream, also .m3u8 and .mpd', defaults: { url: '' } },
+  { id: 'web', group: 'network', label: 'Web page', hint: 'A web page as a picture, rendered by the graphics app (no sound)', defaults: { url: '' } },
   { id: 'whep', group: 'network', label: 'WebRTC (WHEP)', hint: 'WHEP endpoint of OBS, vMix or a WebRTC server', need: 'whep', defaults: { url: '' } },
   { id: 'st2110', group: 'network', label: 'SMPTE ST 2110', hint: 'Reserved; needs the Intel Media Transport Library plugin', need: 'st2110', pick: 'sdp', defaults: { path: '' } },
   { id: 'file', group: 'files', label: 'Video file', hint: 'Plays in a loop', pick: 'video', defaults: { path: '' } },
@@ -137,6 +139,10 @@ export function buildSpec(kind: SourceKindId, v: SourceValues): string | null {
       const u = url(v.url, ['https', 'http'])
       return u ? `whep:${u}` : null
     }
+    case 'web': {
+      const u = url(v.url, ['https', 'http'])
+      return u ? `web:${u}` : null
+    }
     case 'file':
     case 'image':
     case 'folder':
@@ -172,6 +178,7 @@ export function parseSpec(spec: string | null | undefined): { kind: SourceKindId
   if (/^rtsps?:\/\/./i.test(s)) return { kind: 'rtsp', values: { url: s } }
   if (/^https?:\/\/./i.test(s)) return { kind: 'http', values: { url: s } }
   if ((m = /^whep:(.+)$/.exec(s))) return { kind: 'whep', values: { url: m[1] } }
+  if ((m = /^web:(.+)$/.exec(s))) return { kind: 'web', values: { url: m[1] } }
   for (const [kind, prefix] of Object.entries(PATH_PREFIX) as [SourceKindId, string][])
     if (s.startsWith(prefix) && s.length > prefix.length) return { kind, values: { path: s.slice(prefix.length) } }
   if ((m = /^decklink:(\d+)$/.exec(s))) return { kind: 'decklink', values: { n: m[1] } }

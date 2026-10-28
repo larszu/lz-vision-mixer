@@ -19,6 +19,8 @@ export type EngineMessage =
   | { type: 'clear'; layer: number }
   | { type: 'rescan' }
   | { type: 'displays'; names: string[] }
+  | { type: 'web'; slot: number; url: string; port: number }
+  | { type: 'webStop'; slot: number }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
@@ -64,6 +66,15 @@ export function parseEngineMessage(text: string, layerCount?: number): ParseResu
     }
   }
   if (raw.type === 'rescan') return { ok: true, msg: { type: 'rescan' } }
+  if (raw.type === 'web') {
+    const url = typeof raw.url === 'string' && /^https?:\/\//.test(raw.url) ? raw.url : null
+    if (!isInt(raw.slot) || raw.slot < 1 || !url || !isInt(raw.port) || raw.port < 1 || raw.port > 65535) return fail('bad web input')
+    return { ok: true, msg: { type: 'web', slot: raw.slot, url, port: raw.port } }
+  }
+  if (raw.type === 'webStop') {
+    if (!isInt(raw.slot) || raw.slot < 1) return fail('bad slot')
+    return { ok: true, msg: { type: 'webStop', slot: raw.slot } }
+  }
   if (raw.type === 'displays') {
     const names = Array.isArray(raw.names) ? raw.names.filter((n): n is string => typeof n === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(n)) : []
     return { ok: true, msg: { type: 'displays', names } }

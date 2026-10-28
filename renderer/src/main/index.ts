@@ -13,6 +13,7 @@ import { calibratePixelFormat } from './calibrate'
 import { parseArgs } from './cli'
 import { EngineLink } from './engineLink'
 import { Layer } from './layer'
+import { WebInput } from './webInput'
 import { scanLibrary, type LibraryEntry } from './library'
 import { displayUrl, layerMessage, libraryMessage, type EngineMessage, type HelloMessage } from './protocol'
 import type { Format, LayerState } from './types'
@@ -53,6 +54,8 @@ function main(): void {
   // Screen outputs of the engine, and the full-screen windows showing them.
   let displays: string[] = []
   const displayWins = new Map<string, BrowserWindow>()
+  // Web pages the engine uses as inputs, by input number.
+  const webInputs = new Map<number, WebInput>()
   const de = () => app.getLocale().startsWith('de')
 
   const engineHost = (() => {
@@ -72,6 +75,9 @@ function main(): void {
     onClose() {
       log('engine connection closed, retrying')
       for (const l of layers) l.sink.setTarget(null, null)
+      // The engine sends its web inputs again when it is back.
+      for (const w of webInputs.values()) w.destroy()
+      webInputs.clear()
       pushStatus()
     },
     onMessage: (msg) => void handle(msg),
@@ -121,6 +127,18 @@ function main(): void {
   async function handle(msg: EngineMessage): Promise<void> {
     if (msg.type === 'hello') return applyHello(msg)
     if (msg.type === 'rescan') return rescan()
+    if (msg.type === 'web') {
+      if (!format) return log(`web input ${msg.slot} before hello, ignored`)
+      const w = webInputs.get(msg.slot)
+      if (w) w.update(msg.url, msg.port, engineHost)
+      else webInputs.set(msg.slot, new WebInput(msg.slot, msg.url, msg.port, engineHost, format, pixelFormat, log))
+      return
+    }
+    if (msg.type === 'webStop') {
+      webInputs.get(msg.slot)?.destroy()
+      webInputs.delete(msg.slot)
+      return
+    }
     if (msg.type === 'displays') {
       displays = msg.names
       for (const [name, win] of displayWins) if (!displays.includes(name)) win.close()
@@ -306,6 +324,7 @@ function main(): void {
     quitting = true
     link.stop()
     for (const l of layers) l.destroy()
+    for (const w of webInputs.values()) w.destroy()
   })
 
   void app.whenReady().then(async () => {

@@ -12,6 +12,7 @@ const URL_PLACEHOLDER: Partial<Record<SourceKindId, string>> = {
   rtsp: 'rtsp://192.168.1.50:554/stream1',
   http: 'https://example.com/live/index.m3u8',
   whep: 'https://server/whep/endpoint',
+  web: 'https://example.org/scores',
 }
 
 const PATH_PLACEHOLDER: Partial<Record<PickKind, string>> = {
@@ -138,6 +139,7 @@ function KindForm({ kind, values, set, state }: { kind: SourceKindId; values: So
     case 'rtsp':
     case 'http':
     case 'whep':
+    case 'web':
       return (
         <Field label={t('URL')} wide>
           <input value={v('url')} onChange={on('url')} placeholder={URL_PLACEHOLDER[kind]} autoComplete="off" spellCheck={false} />

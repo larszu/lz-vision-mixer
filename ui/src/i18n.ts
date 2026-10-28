@@ -416,6 +416,8 @@ const de: Record<string, string> = {
   'Room counts up to 80 % of the whole machine, other programs included.': 'Gerechnet wird bis 80 % des ganzen Rechners, andere Programme eingeschlossen.',
 
   // Production: show, media, keyer, key outputs, tally
+  'Web page': 'Webseite',
+  'A web page as a picture, rendered by the graphics app (no sound)': 'Eine Webseite als Bild, gerendert von der Grafik-App (ohne Ton)',
   'Triggers': 'Trigger',
   'Record a macro first': 'Erst ein Makro aufnehmen',
   'Add trigger': 'Trigger hinzufügen',
