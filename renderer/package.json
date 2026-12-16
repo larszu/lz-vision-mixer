@@ -27,7 +27,7 @@
     "electron": "^42.11.13",
     "electron-builder": "^26.15.3",
     "typescript": "~6.0.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "allowScripts": {
     "electron@42.11.13": true,
