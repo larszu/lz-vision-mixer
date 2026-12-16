@@ -19,7 +19,7 @@
     "dist:linux": "npm run build && electron-builder --config electron-builder.cjs --linux --publish never"
   },
   "dependencies": {
-    "ws": "^8.18.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
