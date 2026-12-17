@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 824 824" width="824" height="824"><defs>
+  <linearGradient id="fg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#26426A"/>
+    <stop offset="0.55" stop-color="#1D324F"/>
+    <stop offset="1" stop-color="#132040"/>
+  </linearGradient>
+  <linearGradient id="fl" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
+  </linearGradient>
+  <filter id="fs" x="-10%" y="-10%" width="120%" height="125%">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+    <feOffset dy="12"/>
+    <feComponentTransfer><feFuncA type="linear" slope="0.32"/></feComponentTransfer>
+    <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+</defs><rect x="0" y="0" width="824" height="824" rx="185" fill="url(#fg)"/><rect x="0" y="0" width="824" height="824" rx="185" fill="url(#fl)"/><rect x="3" y="3" width="818" height="818" rx="182" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="6"/><rect x="170" y="210" width="92" height="92" rx="20" fill="#F6F5F0"/><rect x="290" y="210" width="92" height="92" rx="20" fill="#8C9CB3"/><rect x="170" y="366" width="92" height="92" rx="20" fill="#8C9CB3"/><rect x="290" y="366" width="92" height="92" rx="20" fill="#8C9CB3"/><path d="M 560 190 V 634" fill="none" stroke="#8C9CB3" stroke-width="42.0" stroke-linecap="round" stroke-linejoin="round"/><rect x="470" y="330" width="180" height="80" rx="30" fill="#F6F5F0"/><path d="M 560 410 V 500" fill="none" stroke="#F6F5F0" stroke-width="75.60000000000001" stroke-linecap="round" stroke-linejoin="round"/></svg>
