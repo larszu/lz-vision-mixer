@@ -8,8 +8,9 @@ const basis = {
   // Bundled OGraf graphics stay real files next to the app (process.resourcesPath/graphics), so their
   // folder path can be shown and users can copy them.
   extraResources: [{ from: 'graphics', to: 'graphics' }],
-  directories: { output: 'release' },
+  directories: { output: 'release', buildResources: 'build' },
   mac: {
+    icon: 'build/icon.icns',
     category: 'public.app-category.video',
     target: [
       { target: 'dmg', arch: 'universal' },
@@ -26,8 +27,8 @@ const basis = {
     hardenedRuntime: false,
     gatekeeperAssess: false,
   },
-  win: { target: ['nsis', 'portable'] },
-  linux: { target: ['AppImage', 'deb'], category: 'AudioVideo', maintainer: 'Lars Zumpe' },
+  win: { icon: 'build/icon.ico', target: ['nsis', 'portable'] },
+  linux: { icon: 'build/icon.png', target: ['AppImage', 'deb'], category: 'AudioVideo', maintainer: 'Lars Zumpe' },
   nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true },
   publish: [{ provider: 'github', owner: 'larszu', repo: 'lz-vision-mixer', releaseType: 'release' }],
 }
