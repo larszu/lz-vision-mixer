@@ -47,14 +47,31 @@ pub fn list_outputs() -> Vec<Found> {
     list_class("Audio/Sink")
 }
 
+/// A device query may hang inside a driver (seen with Core Audio when coreaudiod stops answering).
+/// The mixer then starts without that device class instead of never opening its port.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 fn list_class(class: &str) -> Vec<Found> {
-    let monitor = gst::DeviceMonitor::new();
-    monitor.add_filter(Some(class), None);
-    if monitor.start().is_err() {
-        return Vec::new();
-    }
-    let devices = monitor.devices();
-    monitor.stop();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let filter = class.to_string();
+    std::thread::spawn(move || {
+        let monitor = gst::DeviceMonitor::new();
+        monitor.add_filter(Some(&filter), None);
+        if monitor.start().is_err() {
+            let _ = tx.send(Vec::new());
+            return;
+        }
+        let devices: Vec<gst::Device> = monitor.devices().into_iter().collect();
+        monitor.stop();
+        let _ = tx.send(devices);
+    });
+    let devices = match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(d) => d,
+        Err(_) => {
+            tracing::warn!("listing {class} devices did not finish within {PROBE_TIMEOUT:?}; continuing without them");
+            return Vec::new();
+        }
+    };
     let mut out: Vec<Found> = Vec::new();
     for device in devices {
         let name = device.display_name().to_string();

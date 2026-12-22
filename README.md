@@ -69,18 +69,31 @@ More views: [video follows audio](docs/ui-vfa.png) · [graphics](docs/ui-graphic
 
 ## Install
 
-1. **GStreamer 1.24 or newer** with the base, good, bad, ugly and libav plugins:
-   - macOS: `brew install gstreamer`
-   - Windows: the MSVC runtime installer from [gstreamer.freedesktop.org](https://gstreamer.freedesktop.org/download/) (complete installation)
-   - Linux (Debian/Ubuntu): `sudo apt install gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav`
-2. For DeckLink: Blackmagic Desktop Video (driver). For NDI: the NDI runtime from [ndi.video](https://ndi.video/) and the GStreamer NDI plugin (part of the Homebrew package; on Linux/Windows from gst-plugins-rs).
-3. For graphics: install **LZ Vision Mixer Graphics** (the renderer) from the same release page. Start it next to the engine — it connects by itself and shows its status in a small window and the tray — or let the engine start it: `--renderer "/Applications/LZ Vision Mixer Graphics.app"`. Own OGraf graphics go into `~/Documents/LZ Vision Mixer/Graphics`.
-4. Download the engine for your system from [Releases](https://github.com/larszu/lz-vision-mixer/releases) and start it:
-   ```bash
-   ./lz-vision-mixer --open                 # 1080p50, UI on 127.0.0.1:4195
-   ./lz-vision-mixer --format 1080p59.94 --listen 0.0.0.0:4195
-   ```
-   `--listen 0.0.0.0:4195` lets tablets and other computers on the network operate the mixer.
+Download from [Releases](https://github.com/larszu/lz-vision-mixer/releases/latest). GStreamer is inside the macOS and Windows installers; nothing has to be installed first.
+
+| System | File | Install |
+|---|---|---|
+| macOS 13+ Apple silicon | `lz-vision-mixer-<version>-macos-arm64.dmg` | Open, drag **LZ Vision Mixer** to Applications |
+| macOS 13+ Intel | `lz-vision-mixer-<version>-macos-x64.dmg` | same |
+| Windows 10/11 x64 | `lz-vision-mixer-<version>-windows-x64-setup.exe` | Double-click; installs for the current user without admin rights |
+| Ubuntu 24.04 | `lz-vision-mixer-<version>-linux-amd64.deb` | Double-click (App Center) or `sudo apt install ./lz-vision-mixer-*.deb`; pulls GStreamer from Ubuntu |
+
+Start **LZ Vision Mixer** from Applications, the Start menu or the app list. The web UI opens in the browser (127.0.0.1:4195); the menu bar or tray icon opens it again or quits the mixer.
+
+- **First start on macOS:** until the app is notarised by Apple, macOS says the developer cannot be verified. Right-click the app in Applications → **Open**, or on macOS 15 and later System Settings → Privacy & Security → **Open Anyway**. Needed once.
+- **Windows SmartScreen:** until the setup is signed, Windows shows "Windows protected your PC". Click **More info** → **Run anyway**. Needed once.
+- **Graphics:** install **LZ Vision Mixer Graphics** (the renderer) from the same release page: `LZ Vision Mixer Graphics-<version>-universal.dmg`, `LZ Vision Mixer Graphics Setup <version>.exe`, AppImage or .deb. When it is installed, the mixer starts it by itself. Own OGraf graphics go into `~/Documents/LZ Vision Mixer/Graphics`.
+- **DeckLink:** Blackmagic Desktop Video (driver). **NDI:** the NDI runtime from [ndi.video](https://ndi.video/); the GStreamer NDI plugin is included on macOS and Windows.
+- **Software H.264:** without a hardware encoder (VideoToolbox, NVENC, Quick Sync, Media Foundation) the macOS and Windows installers use Cisco OpenH264; they ship no GPL parts of GStreamer (x264, x265). On Ubuntu, x264 comes from `gstreamer1.0-plugins-ugly` if installed.
+
+From a terminal the engine takes options:
+
+```bash
+lz-vision-mixer --open                                  # 1080p50, UI on 127.0.0.1:4195
+lz-vision-mixer --format 1080p59.94 --listen 0.0.0.0:4195
+```
+
+On macOS the engine is `/Applications/LZ Vision Mixer.app/Contents/MacOS/lz-vision-mixer`, on Windows `%LOCALAPPDATA%\Programs\LZ Vision Mixer\bin\lz-vision-mixer.exe`. `--listen 0.0.0.0:4195` lets tablets and other computers on the network operate the mixer.
 
 The UI shows which of DeckLink, NDI, SRT and the encoders this computer can use.
 
@@ -106,4 +119,4 @@ cargo test --manifest-path engine/Cargo.toml
 
 ## Licence
 
-MIT. Uses GStreamer (LGPL). DeckLink is a trademark of Blackmagic Design, NDI® a trademark of Vizrt NDI AB; not affiliated with either.
+MIT. Uses GStreamer (LGPL); the macOS and Windows installers ship the official GStreamer runtime without its GPL parts, its licence texts in the package (`Contents/Resources/gstreamer/licenses`, `share\licenses`), sources at [gstreamer.freedesktop.org/src](https://gstreamer.freedesktop.org/src/). DeckLink is a trademark of Blackmagic Design, NDI® a trademark of Vizrt NDI AB; not affiliated with either.

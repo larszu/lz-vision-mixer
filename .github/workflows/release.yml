@@ -1,25 +1,40 @@
 name: Release
+# Installers without prerequisites: macOS DMG (Apple silicon and Intel) and Windows setup ship their own
+# GStreamer runtime (official build, without GPL parts); Ubuntu gets a .deb on the distribution's GStreamer.
+# Signing only runs when the secrets exist (names as in lz-lizenz/docs/signierung.md); without them the
+# builds are ad-hoc signed (macOS) or unsigned (Windows) and the run stays green.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: write
+env:
+  GST_VERSION: "1.26.11"
 jobs:
-  build:
+  engine:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             name: macos-arm64
-          - os: ubuntu-latest
-            name: linux-x64
+          - os: macos-15-intel
+            name: macos-x64
+          - os: ubuntu-24.04
+            name: linux-amd64
           - os: windows-latest
             name: windows-x64
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+      AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -27,84 +42,165 @@ jobs:
       - name: UI
         working-directory: ui
         run: npm ci && npm run build
-      - name: GStreamer (macOS)
-        if: runner.os == 'macOS'
-        run: brew install gstreamer pkg-config
-      - name: GStreamer (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-      # Partial downloads are saved even when the job fails, so every run
-      # continues where the last one stopped (the server is slow and drops
-      # connections); once complete, they come from the cache.
-      - name: GStreamer installers (restore)
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
-        with:
-          path: gst-msi
-          key: gstreamer-msi-1.26.9-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: gstreamer-msi-1.26.9-
-      - name: GStreamer (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        # Official MSIs from gstreamer.freedesktop.org. The server drops
-        # connections mid-file (HTTP/2 protocol errors, truncated files), so
-        # download over HTTP/1.1 and resume until the size matches; the cache
-        # above keeps them for later runs.
-        run: |
-          $v = "1.26.9"
-          $base = "https://gstreamer.freedesktop.org/data/pkg/windows/$v/msvc"
-          New-Item -ItemType Directory -Force gst-msi | Out-Null
-          foreach ($m in @("gstreamer-1.0-msvc-x86_64-$v.msi", "gstreamer-1.0-devel-msvc-x86_64-$v.msi")) {
-            $f = "gst-msi/$m"
-            $total = [int64]((curl.exe -sIL --http1.1 "$base/$m" | Select-String -Pattern '^content-length' | Select-Object -Last 1).ToString().Split(':')[1].Trim())
-            for ($i = 0; $i -lt 200; $i++) {
-              $have = if (Test-Path $f) { (Get-Item $f).Length } else { 0 }
-              if ($have -eq $total) { break }
-              # A resume the server answered with the whole file again leaves it
-              # too long; it can never match, so start that file over.
-              if ($have -gt $total) { Remove-Item $f; Write-Host "$m was too long ($have > $total), restarting" }
-              curl.exe -sfL --http1.1 -C - -o $f "$base/$m"
-            }
-            $have = if (Test-Path $f) { (Get-Item $f).Length } else { 0 }
-            Write-Host "$m : $have of $total bytes"
-            if ($have -ne $total) { throw "download of $m incomplete ($have of $total bytes)" }
-            Start-Process msiexec -ArgumentList "/i", $f, "/qn", "ADDLOCAL=ALL" -Wait
-          }
-          choco install -y pkgconfiglite --no-progress
-          $root = "C:\Program Files\gstreamer\1.0\msvc_x86_64"
-          if (-not (Test-Path "$root\lib\pkgconfig\gstreamer-1.0.pc")) { throw "GStreamer devel files missing under $root" }
-          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: GStreamer installers (save)
-        if: always() && runner.os == 'Windows'
-        uses: actions/cache/save@v4
-        with:
-          path: gst-msi
-          key: gstreamer-msi-1.26.9-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Version from tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: sed -i.bak "s/^version = \".*\"/version = \"${GITHUB_REF_NAME#v}\"/" engine/Cargo.toml
-      - run: cargo build --release --manifest-path engine/Cargo.toml
-      - name: Package
-        shell: bash
+
+      # macOS: official GStreamer runtime instead of Homebrew, packed into the app
+      - name: GStreamer packages (macOS, cache)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: target/gstreamer/cache
+          key: gstreamer-macos-${{ hashFiles('packaging/gstreamer-macos.sh') }}
+      - name: GStreamer SDK (macOS)
+        if: runner.os == 'macOS'
         run: |
-          mkdir -p pkg
-          exe=lz-vision-mixer; [ "$RUNNER_OS" = Windows ] && exe=lz-vision-mixer.exe
-          cp "engine/target/release/$exe" pkg/
-          cp README.md LICENSE pkg/
-          cd pkg
-          if [ "$RUNNER_OS" = Windows ]; then 7z a ../lz-vision-mixer-${{ matrix.name }}.zip . ; else tar czf ../lz-vision-mixer-${{ matrix.name }}.tar.gz . ; fi
+          packaging/gstreamer-macos.sh sdk
+          sdk="$PWD/target/gstreamer/sdk"
+          {
+            echo "PKG_CONFIG_LIBDIR=$sdk/lib/pkgconfig"
+            echo "PKG_CONFIG_PATH="
+            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,@executable_path/../Frameworks/GStreamer/lib"
+          } >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      - name: GStreamer (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-pil
+      - name: GStreamer packages (Windows, cache)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: gst-msi
+          key: gstreamer-msvc-${{ env.GST_VERSION }}
+      - name: GStreamer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # gstreamer.freedesktop.org keeps only the newest release of a series: when it disappears, set
+        # GST_VERSION and the SHA-256 below (and in packaging/gstreamer-macos.sh) to the new release.
+        run: |
+          $base = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc"
+          $sha = @{
+            "gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.msi" = "31cbc21fa0950b5c1e79c80959b2799805cb05a7a35953a13a9f790776137605"
+            "gstreamer-1.0-devel-msvc-x86_64-$env:GST_VERSION.msi" = "af0a0720692052aaf5fb0cf2847ef34a87016ef0f914328d516f049e6c86f587"
+          }
+          New-Item -ItemType Directory -Force gst-msi | Out-Null
+          foreach ($name in $sha.Keys) {
+            $f = "gst-msi\$name"
+            if (-not ((Test-Path $f) -and (Get-FileHash $f).Hash -eq $sha[$name].ToUpper())) {
+              curl.exe -fsSL --http1.1 --retry 8 --retry-all-errors --retry-delay 10 -o $f "$base/$name"
+              if ($LASTEXITCODE -ne 0 -or (Get-FileHash $f).Hash -ne $sha[$name].ToUpper()) { throw "download of $name failed or wrong SHA-256" }
+            }
+            Start-Process msiexec -ArgumentList "/i $f /qn ADDLOCAL=ALL" -Wait
+          }
+          choco install -y pkgconfiglite --no-progress
+          $root = "C:\Program Files\gstreamer\1.0\msvc_x86_64"
+          if (-not (Test-Path "$root\lib\pkgconfig\gstreamer-1.0.pc")) { throw "GStreamer devel files missing under $root" }
+          "GSTREAMER_ROOT=$root" | Out-File -Append $env:GITHUB_ENV
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "PKG_CONFIG_PATH=$root\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - run: cargo build --release --manifest-path engine/Cargo.toml
+
+      - name: Package macOS (DMG with GStreamer, checked in a clean environment)
+        if: runner.os == 'macOS'
+        env:
+          MAC_CERTIFICATES_P12: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_P12_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_APP_IDENTITY: ${{ secrets.MAC_APP_IDENTITY }}
+          APPLE_API_P8: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: packaging/macos.sh
+      - name: Package Linux (.deb)
+        if: runner.os == 'Linux'
+        run: |
+          packaging/linux.sh
+          sudo apt-get install -y ./target/desktop/*.deb
+          lz-vision-mixer --version
+      - name: Bundle (Windows, checked in a clean environment)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging\windows-bundle.ps1 -GstRoot $env:GSTREAMER_ROOT
+      - name: Sign programs (Azure Artifact Signing)
+        if: runner.os == 'Windows' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ env.AZURE_TENANT_ID }}
+          azure-client-id: ${{ env.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ env.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ env.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\windows-app
+          files-folder-filter: exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path engine\Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          & $compiler "/DVersion=$version" packaging\windows.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Sign installer (Azure Artifact Signing)
+        if: runner.os == 'Windows' && env.AZURE_CLIENT_SECRET != '' && env.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ env.AZURE_TENANT_ID }}
+          azure-client-id: ${{ env.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ env.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ env.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\desktop
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Install without admin rights, start, uninstall (smoke test)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item target\desktop\*-setup.exe
+          $dir = "$env:RUNNER_TEMP\LZ Vision Mixer"
+          Start-Process $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /DIR=`"$dir`" /TASKS=desktopicon" -Wait
+          if (-not (Test-Path "$dir\LZ Vision Mixer.exe")) { throw "launcher missing after installation" }
+          $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
+          & "$dir\bin\lz-vision-mixer.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "installed lz-vision-mixer.exe does not start" }
+          $p = Start-Process "$dir\bin\lz-vision-mixer.exe" -ArgumentList "--no-config --listen 127.0.0.1:4296 --osc off" -PassThru -WindowStyle Hidden
+          $ok = $false
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) { Start-Sleep 1; try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:4296/api/state).StatusCode -eq 200 } catch {} }
+          Stop-Process -Id $p.Id -Force
+          if (-not $ok) { throw "web UI does not answer" }
+          Start-Sleep 2
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 5
+          if (Test-Path "$dir\bin\lz-vision-mixer.exe") { throw "uninstall incomplete" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.name }}
+          path: |
+            target/desktop/*.dmg
+            target/desktop/*.deb
+            target/desktop/*-setup.exe
+          retention-days: 1
+          if-no-files-found: error
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes || true
           shopt -s nullglob
-          gh release upload "$GITHUB_REF_NAME" lz-vision-mixer-*.tar.gz lz-vision-mixer-*.zip --clobber
+          gh release upload "$GITHUB_REF_NAME" target/desktop/*.dmg target/desktop/*.deb target/desktop/*-setup.exe --clobber
   renderer:
     strategy:
       fail-fast: false
@@ -129,6 +225,37 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: npm version "${GITHUB_REF#refs/tags/v}" --no-git-tag-version --allow-same-version
       - run: npm run build
+      # Signing (lz-lizenz/docs/signierung.md) only with the secrets; scripts/signierung.cjs decides.
+      - name: Signing environment
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_PUBLISHER: ${{ secrets.AZURE_SIGNING_PUBLISHER }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$MAC_CERT_P12_BASE64" ] && [ -n "$MAC_CERT_PASSWORD" ]; then
+            echo "CSC_LINK=$(printf '%s' "$MAC_CERT_P12_BASE64" | tr -d '[:space:]')" >> "$GITHUB_ENV"
+            echo "CSC_KEY_PASSWORD=$MAC_CERT_PASSWORD" >> "$GITHUB_ENV"
+            if [ -n "$APPLE_API_KEY_P8_BASE64" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+              printf '%s' "$APPLE_API_KEY_P8_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+              chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+              echo "APPLE_API_KEY=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+              echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
+              echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
+            fi
+          elif [ "$RUNNER_OS" = Windows ] && [ -n "$AZURE_CLIENT_SECRET" ] && [ -n "$AZURE_SIGNING_PROFILE" ] && [ -n "$AZURE_SIGNING_PUBLISHER" ]; then
+            for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE AZURE_SIGNING_PUBLISHER; do
+              echo "$v=${!v}" >> "$GITHUB_ENV"
+            done
+          fi
       - run: node node_modules/electron-builder/cli.js --config electron-builder.cjs ${{ matrix.args }} --publish never
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')

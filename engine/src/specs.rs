@@ -280,9 +280,20 @@ pub fn h264_gop(has: &impl Fn(&str) -> bool, kbps: u32, gop: u32) -> Result<Stri
     if has("qsvh264enc") {
         return Ok(format!("qsvh264enc bitrate={kbps} gop-size={gop} low-latency=true"));
     }
+    // Windows Media Foundation (hardware or Microsoft software encoder; part of the Windows installer)
+    if has("mfh264enc") {
+        return Ok(format!("mfh264enc rc-mode=cbr bitrate={kbps} gop-size={gop} bframes=0 low-latency=true"));
+    }
     if has("x264enc") {
         return Ok(format!(
             "x264enc tune=zerolatency speed-preset=veryfast bitrate={kbps} key-int-max={gop}"
+        ));
+    }
+    // Cisco OpenH264 (BSD): software fallback of the macOS and Windows installers, which ship no x264 (GPL)
+    if has("openh264enc") {
+        return Ok(format!(
+            "openh264enc usage-type=camera rate-control=bitrate complexity=low bitrate={} gop-size={gop}",
+            kbps * 1000
         ));
     }
     bail!("no H.264 encoder available")
@@ -337,7 +348,7 @@ pub fn iso(folder: &str, inputs: &[(usize, String)], f: &Format, has: impl Fn(&s
 }
 
 pub fn encoders(has: impl Fn(&str) -> bool) -> Vec<String> {
-    ["vtenc_h264_hw", "nvh264enc", "qsvh264enc", "x264enc", "vtenc_prores", "avenc_prores_ks", "avenc_aac", "fdkaacenc", "voaacenc"]
+    ["vtenc_h264_hw", "nvh264enc", "qsvh264enc", "mfh264enc", "x264enc", "openh264enc", "vtenc_prores", "avenc_prores_ks", "avenc_aac", "fdkaacenc", "voaacenc"]
         .into_iter()
         .filter(|e| has(e))
         .map(String::from)
