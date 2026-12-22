@@ -12,8 +12,9 @@ $plugins = New-Item -ItemType Directory "$app\lib\gstreamer-1.0"
 New-Item -ItemType Directory "$app\lib\gio\modules", "$app\libexec\gstreamer-1.0", "$app\etc\ssl\certs" | Out-Null
 
 # GPL-Bibliotheken, die nie mitkommen (die zugehörigen Plugins fliegen unten über ihre Lizenz raus)
-$gplLibs = '*x264*', '*x265*', '*a52*', '*dca*', '*dvdread*', '*dvdnav*', '*mpeg2*', '*fdk*'
-function Test-Gpl($name) { foreach ($p in $gplLibs) { if ($name -like $p) { return $true } }; return $false }
+# Regex auf den Dateinamen; „dca“ nur am Wortanfang, sonst träfe es gstclosedcaption.dll
+$gplPattern = '(^|[^a-z])(lib|gst)?(x264|x265|a52|dca|dtsdec|resindvd|dvdread|dvdnav|mpeg2|fdk)'
+function Test-Gpl($name) { return $name.ToLower() -match $gplPattern }
 
 # Engine dieses Repos
 Copy-Item engine\target\release\lz-vision-mixer.exe $bin
