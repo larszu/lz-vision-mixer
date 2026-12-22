@@ -17,6 +17,8 @@ if [[ -n "${MAC_CERTIFICATES_P12:-}" && -n "${MAC_P12_PASSWORD:-}" && -n "${MAC_
   printf '%s' "$APPLE_API_P8" | tr -d '[:space:]' | base64 -D > "$signing_dir/key.p8"
   password=$(openssl rand -hex 32)
   security create-keychain -p "$password" "$keychain"
+  # Ohne diese Zeile sperrt sich der Bund nach fuenf Minuten, mitten im Signieren der GStreamer-Dateien.
+  security set-keychain-settings -lut 21600 "$keychain"
   security unlock-keychain -p "$password" "$keychain"
   security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
   security import "$signing_dir/certs.p12" -k "$keychain" -P "$MAC_P12_PASSWORD" -T /usr/bin/codesign
