@@ -1,6 +1,6 @@
 // CommonJS on purpose: the packaged package.json must not say "type": "module"
 // (packaging trap of the av-planner skeleton); this package is "type": "commonjs".
-module.exports = {
+const basis = {
   appId: 'de.zumpelars.vision-mixer.graphics',
   productName: 'LZ Vision Mixer Graphics',
   copyright: `Copyright © ${new Date().getFullYear()} Lars Zumpe`,
@@ -20,13 +20,17 @@ module.exports = {
     // asars are kept apart instead of merged.
     x64ArchFiles: '**/prebuilds/*darwin*/**',
     mergeASARs: false,
-    // Ad-hoc signature: arm64 macOS refuses completely unsigned binaries.
+    // Without certificates: ad-hoc signature (arm64 macOS refuses completely unsigned binaries).
+    // scripts/signierung.cjs switches to Developer ID + notarisation when the secrets are set.
     identity: '-',
     hardenedRuntime: false,
     gatekeeperAssess: false,
   },
   win: { target: ['nsis', 'portable'] },
   linux: { target: ['AppImage', 'deb'], category: 'AudioVideo', maintainer: 'Lars Zumpe' },
-  nsis: { oneClick: false, allowToChangeInstallationDirectory: true },
+  nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true },
   publish: [{ provider: 'github', owner: 'larszu', repo: 'lz-vision-mixer', releaseType: 'release' }],
 }
+
+const { anwenden } = require('./scripts/signierung.cjs');
+module.exports = anwenden(basis, { entitlements: 'build/entitlements.mac.plist' });

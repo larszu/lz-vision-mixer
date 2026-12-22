@@ -3,6 +3,7 @@
 
 mod easing;
 mod buses;
+mod bundle;
 mod devices;
 mod dsp;
 mod format;
@@ -27,6 +28,7 @@ mod vfa;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -61,8 +63,13 @@ struct Args {
     osc: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Before the runtime starts its threads: the environment may only change while one thread runs.
+    bundle::prepare();
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "lz_vision_mixer=info".into()),
@@ -79,11 +86,18 @@ async fn main() -> Result<()> {
     } else {
         args.config.or_else(|| dirs::config_dir().map(|d| d.join("lz-vision-mixer").join("config.json")))
     };
-    let mixer = mixer::Mixer::new(format.clone(), config, args.frame_port)?;
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", args.listen))?;
     let url = format!("http://{}", args.listen);
+    let listener = match tokio::net::TcpListener::bind(args.listen).await {
+        Ok(l) => l,
+        // Started a second time from the app or the start menu: show the running engine.
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && args.open => {
+            tracing::info!("already running on {url}, opening the web UI");
+            let _ = open::that(url.replace("0.0.0.0", "127.0.0.1"));
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot listen on {}", args.listen)),
+    };
+    let mixer = mixer::Mixer::new(format.clone(), config, args.frame_port)?;
     tracing::info!("LZ Vision Mixer {} · {} · {url}", env!("CARGO_PKG_VERSION"), format.name);
     if args.open {
         let _ = open::that(url.replace("0.0.0.0", "127.0.0.1"));
@@ -120,11 +134,21 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(tsl::run(mixer.clone()));
     let m = mixer.clone();
-    axum::serve(listener, server::router(mixer))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let serve = axum::serve(listener, server::router(mixer)).with_graceful_shutdown(async move {
+        let mut rx = stop_rx;
+        let _ = rx.wait_for(|s| *s).await;
+    });
+    let serve = serve.into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        r = &mut serve => r?,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = stop_tx.send(true);
+            // Open browser tabs keep their WebSocket; do not wait for them longer than briefly.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve).await;
+        }
+    }
     tracing::info!("stopping outputs");
     tokio::task::spawn_blocking(move || m.shutdown()).await?;
     if let Some(mut c) = child {
