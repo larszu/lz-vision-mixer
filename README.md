@@ -80,7 +80,7 @@ Download from [Releases](https://github.com/larszu/lz-vision-mixer/releases/late
 
 Start **LZ Vision Mixer** from Applications, the Start menu or the app list. The web UI opens in the browser (127.0.0.1:4195); the menu bar or tray icon opens it again or quits the mixer.
 
-- **First start on macOS:** until the app is notarised by Apple, macOS says the developer cannot be verified. Right-click the app in Applications → **Open**, or on macOS 15 and later System Settings → Privacy & Security → **Open Anyway**. Needed once.
+- **First start on macOS:** the app is signed and notarised by Apple and opens normally.
 - **Windows SmartScreen:** until the setup is signed, Windows shows "Windows protected your PC". Click **More info** → **Run anyway**. Needed once.
 - **Graphics:** install **LZ Vision Mixer Graphics** (the renderer) from the same release page: `LZ Vision Mixer Graphics-<version>-universal.dmg`, `LZ Vision Mixer Graphics Setup <version>.exe`, AppImage or .deb. When it is installed, the mixer starts it by itself. Own OGraf graphics go into `~/Documents/LZ Vision Mixer/Graphics`.
 - **DeckLink:** Blackmagic Desktop Video (driver). **NDI:** the NDI runtime from [ndi.video](https://ndi.video/); the GStreamer NDI plugin is included on macOS and Windows.
