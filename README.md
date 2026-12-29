@@ -1,5 +1,7 @@
 # LZ Vision Mixer
 
+[Product page](https://vision-mixer.zumpelars.de/en/) · [Downloads](https://vision-mixer.zumpelars.de/en/#download) · Free to use.
+
 **Software vision mixer in the manner of vMix: as many inputs as the computer carries, preview/programme with eased transitions, video follows audio for podcasts and talk rounds, EBU OGraf graphics, overlays, multiview, and outputs to DeckLink SDI, NDI, SRT, RTMP and recording.** Engine in Rust on GStreamer, controlled from the browser, Bitfocus Companion or plain HTTP. macOS, Windows, Linux.
 
 ![Web UI](docs/ui.png)
